@@ -25,7 +25,7 @@ The Intel iGPU drives the display (Optimus). **Capture and encode must run on th
 1. **Zero-copy.** Frames stay in GPU memory from capture until compressed. No CPU readback (`Map` on staging textures) in the hot path, except for explicit debug dumps behind the `--dump-frame <path>` flag (used for nothing else).
 2. **Capture:** DXGI Desktop Duplication for displays, Windows.Graphics.Capture for single windows.
 3. **Colour conversion and crop:** `ID3D11VideoProcessor` (fixed-function) for BGRA → NV12 and for region crop via the source rect. **No pixel shaders for conversion or scaling.** Default output = native resolution, no scaling.
-4. **Encode:** Intel Quick Sync via Media Foundation Sink Writer with `IMFDXGIDeviceManager` and `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS`. Fastest preset, quality-based rate control, low-latency, B-frames 0–1, GOP 2 s.
+4. **Encode:** Intel Quick Sync hardware MFT driven directly (async MFT; `MFT_MESSAGE_SET_D3D_MANAGER` with `IMFDXGIDeviceManager`) and muxed by our own fragmented-MP4 writer (`encode/mp4.rs`). No Sink Writer, because it loses time with VFR (see gotchas). The user approved this on 2026-12-03. Fastest preset, quality-based rate control, low-latency, B-frames 0, GOP 2 s.
 5. **Skip unchanged frames** (variable frame rate) using Desktop Duplication's `AccumulatedFrames` / dirty rects, capped at the configured fps.
 6. **Audio:** WASAPI loopback + optional mic, AAC via Media Foundation, QPC timestamps for A/V sync.
 7. **Container:** fragmented MP4 (or MKV) so crashes don't corrupt files.
