@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -249,6 +249,7 @@ pub struct Duplication {
     dup: IDXGIOutputDuplication,
     desc: DuplicationDesc,
     holding: bool,
+    texture: Option<ID3D11Texture2D>,
 }
 
 impl Duplication {
@@ -288,6 +289,7 @@ impl Duplication {
             dup,
             desc,
             holding: false,
+            texture: None,
         })
     }
 
@@ -312,8 +314,8 @@ impl Duplication {
             Err(e) => return Err(e),
         }
         self.holding = true;
-        // Milestone 2 hands this texture to the video processor while the frame is held.
-        drop(resource);
+        // QueryInterface only: no allocation. Valid until the next acquire/release.
+        self.texture = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok());
 
         Ok(Acquired::Frame(FrameInfo {
             last_present_qpc: info.LastPresentTime,
@@ -323,7 +325,13 @@ impl Duplication {
         }))
     }
 
+    /// The desktop image of the frame currently held (BGRA, GPU memory).
+    pub fn texture(&self) -> Option<&ID3D11Texture2D> {
+        self.texture.as_ref()
+    }
+
     pub(crate) fn release(&mut self) -> windows::core::Result<()> {
+        self.texture = None;
         if self.holding {
             self.holding = false;
             // SAFETY: a frame is held by this duplication.

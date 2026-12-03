@@ -1,5 +1,7 @@
-//! khraycorder — milestone 1: select the display's adapter, run Desktop
-//! Duplication, log frame timings once per second.
+//! khraycorder — low-overhead screen recorder.
+
+mod debug_dump;
+mod sink;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,6 +32,7 @@ OPTIONS:
     --output <N>        Capture display #N from --list (default: primary)
     --fps <N>           Frame-rate cap, 1-240 (default: 60)
     --duration <SECS>   Stop after SECS seconds (default: until Ctrl+C)
+    --dump-frame <PATH> Debug: convert one frame, write PATH.nv12 + PATH.png, exit
     -h, --help          Show this help
 
 Logs: console and %APPDATA%\\khraycorder\\logs. Set RUST_LOG=debug for more.";
@@ -40,6 +43,7 @@ struct Args {
     output: OutputSelector,
     fps: u32,
     duration: Option<Duration>,
+    dump_frame: Option<PathBuf>,
 }
 
 /// `Ok(None)` means help was printed.
@@ -49,6 +53,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
         output: OutputSelector::Primary,
         fps: 60,
         duration: None,
+        dump_frame: None,
     };
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -80,6 +85,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
                     bail!("--duration must be at least 1 second");
                 }
                 out.duration = Some(Duration::from_secs(secs));
+            }
+            "--dump-frame" => {
+                out.dump_frame = Some(PathBuf::from(value(&mut it, "--dump-frame")?));
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -236,12 +244,22 @@ fn real_main(args: Args) -> Result<()> {
         output: args.output,
         fps: args.fps,
     };
+    let dump_frame = args.dump_frame.clone();
     let capture_thread = {
         let stop = Arc::clone(&stop);
         thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let result = capture::run(&cfg, &stop);
+                let mut sink = sink::VideoSink::new(None, dump_frame);
+                let result = capture::run(&cfg, &stop, &mut sink);
+                info!(
+                    converted = sink.converted,
+                    convert_errors = sink.errors,
+                    "video processor summary"
+                );
+                // Signal through the flag, not is_finished(): this thread is
+                // still running when the main thread wakes.
+                stop.store(true, Ordering::SeqCst);
                 main_thread.unpark();
                 result
             })
@@ -308,7 +326,8 @@ mod tests {
                 list: false,
                 output: OutputSelector::Primary,
                 fps: 60,
-                duration: None
+                duration: None,
+                dump_frame: None,
             }
         );
     }

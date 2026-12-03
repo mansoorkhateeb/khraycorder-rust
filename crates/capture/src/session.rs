@@ -13,13 +13,16 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use crate::backoff::Backoff;
+use crate::dxgi::DuplicationDesc;
 use crate::dxgi::{Acquired, D3dDevice, Duplication, Topology};
 use crate::error::Hr;
+use crate::frame::FrameInfo;
 use crate::limiter::FrameLimiter;
 use crate::stats::{Report, Stats};
 use crate::sys::{qpc_frequency, qpc_now, MmcssGuard};
-use crate::topology::{OutputSelector, Rotation, VENDOR_INTEL};
+use crate::topology::{OutputSelector, VENDOR_INTEL};
 use crate::CaptureError;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 /// Upper bound on how long one `AcquireNextFrame` blocks, so the stop flag
 /// is seen promptly. Waiting costs no CPU.
@@ -36,10 +39,34 @@ pub struct CaptureConfig {
     pub fps: u32,
 }
 
-/// Runs the capture loop on the calling thread until `stop` is set.
-/// Returns totals for the whole run. Only start-up problems and an
-/// NVIDIA-owned output are fatal; everything else is recovered.
-pub fn run(cfg: &CaptureConfig, stop: &AtomicBool) -> Result<Report, CaptureError> {
+pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Consumes captured frames on the capture thread (convert, then hand off
+/// to the encoder). Keeps `capture` independent of the other crates.
+pub trait FrameSink {
+    /// Duplication (re)started. The device may be new (after a device loss)
+    /// and the desktop size may have changed. An error stops capture.
+    fn on_start(&mut self, device: &D3dDevice, desc: &DuplicationDesc) -> Result<(), SinkError>;
+
+    /// A frame passed the fps cap. `texture` (BGRA) is only valid during this
+    /// call. Hot path: must not allocate or block.
+    fn on_frame(&mut self, texture: &ID3D11Texture2D, info: &FrameInfo);
+
+    /// Polled once per loop iteration; `true` ends capture cleanly.
+    fn finished(&self) -> bool {
+        false
+    }
+}
+
+/// Runs the capture loop on the calling thread until `stop` is set (or the
+/// sink says it is finished). Returns totals for the whole run. Only start-up
+/// problems, sink failures and an NVIDIA-owned output are fatal; everything
+/// else is recovered.
+pub fn run<S: FrameSink>(
+    cfg: &CaptureConfig,
+    stop: &AtomicBool,
+    sink: &mut S,
+) -> Result<Report, CaptureError> {
     let _mmcss = match MmcssGuard::register_capture_thread() {
         Ok(g) => Some(g),
         Err(e) => {
@@ -56,6 +83,7 @@ pub fn run(cfg: &CaptureConfig, stop: &AtomicBool) -> Result<Report, CaptureErro
             context: "start Desktop Duplication",
             source,
         })?;
+    pipeline.notify_sink(sink)?;
 
     let mut s = Session {
         cfg: *cfg,
@@ -65,12 +93,15 @@ pub fn run(cfg: &CaptureConfig, stop: &AtomicBool) -> Result<Report, CaptureErro
         backoff: Backoff::new(freq),
         outage: None,
         freq,
+        sink,
     };
     info!(fps_cap = cfg.fps, "capture running");
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !s.sink.finished() {
         s.tick()?;
     }
+    // Release the held frame before the sink (and its views) go away.
+    s.pipeline = None;
     Ok(s.stats.totals(qpc_now()))
 }
 
@@ -131,16 +162,18 @@ impl Pipeline {
             rotation = ?d.rotation,
             "Desktop Duplication started"
         );
-        if matches!(
-            d.rotation,
-            Rotation::Rotate90 | Rotation::Rotate180 | Rotation::Rotate270
-        ) {
-            warn!(rotation = ?d.rotation, "rotated display: frames are unrotated until milestone 2");
-        }
         if d.image_in_system_memory {
             warn!("desktop image is in system memory: slow path, check the adapter selection");
         }
         self.dup = Some(dup);
+        Ok(())
+    }
+
+    fn notify_sink<S: FrameSink>(&self, sink: &mut S) -> Result<(), CaptureError> {
+        if let Some(dup) = &self.dup {
+            sink.on_start(&self.device, dup.desc())
+                .map_err(CaptureError::Sink)?;
+        }
         Ok(())
     }
 }
@@ -175,7 +208,7 @@ struct Outage {
     duplication_failures: u32,
 }
 
-struct Session {
+struct Session<'a, S: FrameSink> {
     cfg: CaptureConfig,
     pipeline: Option<Pipeline>,
     limiter: FrameLimiter,
@@ -183,9 +216,10 @@ struct Session {
     backoff: Backoff,
     outage: Option<Outage>,
     freq: i64,
+    sink: &'a mut S,
 }
 
-impl Session {
+impl<S: FrameSink> Session<'_, S> {
     /// One loop iteration. Hot path when the pipeline is up: no allocations,
     /// no blocking I/O, at most one log line per second.
     fn tick(&mut self) -> Result<(), CaptureError> {
@@ -210,7 +244,11 @@ impl Session {
                 } else {
                     let accepted = self.limiter.accept(f.last_present_qpc);
                     self.stats.on_frame(&f, accepted, acquired_at);
-                    // Milestone 2: accepted frames go to the video processor here.
+                    if accepted {
+                        if let Some(tex) = dup.texture() {
+                            self.sink.on_frame(tex, &f);
+                        }
+                    }
                 }
             }
             Err(e) => self.interrupt(&e),
@@ -269,6 +307,7 @@ impl Session {
 
         match p.start_duplication() {
             Ok(()) => {
+                p.notify_sink(self.sink)?;
                 self.backoff.reset();
                 self.limiter.reset();
                 if let Some(o) = self.outage.take() {

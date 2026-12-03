@@ -22,6 +22,9 @@ pub enum CaptureError {
 
     #[error("{0}")]
     Unexpected(&'static str),
+
+    #[error("frame consumer failed: {0}")]
+    Sink(#[source] crate::session::SinkError),
 }
 
 pub(crate) trait WinContext<T> {

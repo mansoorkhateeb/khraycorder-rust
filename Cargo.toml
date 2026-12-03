@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/capture", "crates/app"]
+members = ["crates/capture", "crates/convert", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 capture = { path = "crates/capture" }
+convert = { path = "crates/convert" }
 windows = "0.58"
 thiserror = "2"
 anyhow = "1"

@@ -16,5 +16,7 @@ pub mod sys;
 pub mod topology;
 
 pub use error::CaptureError;
-pub use session::{run, CaptureConfig};
+pub use session::{run, CaptureConfig, FrameSink, SinkError};
 pub use stats::Report;
+/// Re-exported so consumers name the same type the sink receives.
+pub use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
