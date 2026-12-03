@@ -2,6 +2,8 @@
 //! GPU, straight into the hardware encoder's sample pool.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use capture::dxgi::{D3dDevice, DuplicationDesc};
@@ -9,15 +11,20 @@ use capture::frame::FrameInfo;
 use capture::topology::Rotation as CapRotation;
 use capture::{FrameSink, ID3D11Texture2D, SinkError};
 use convert::{InputDesc, Region, Rotation, VideoConverter};
-use encode::{Codec, EncoderSession, VideoSettings};
+use encode::{AudioStreamConfig, Codec, EncoderSession, VideoSettings};
+
+use crate::audio_thread::AudioTargets;
+use crate::pause::PauseClock;
 use tracing::{info, warn};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RecordConfig {
     pub path: PathBuf,
     pub codec: Codec,
     pub quality: u32,
     pub fps: u32,
+    /// AAC tracks to create, and where to send their ports.
+    pub audio: Option<(Vec<AudioStreamConfig>, Sender<AudioTargets>)>,
 }
 
 pub enum Mode {
@@ -31,6 +38,7 @@ pub struct VideoSink {
     crop: Option<Region>,
     origin_qpc: i64,
     qpc_freq: i64,
+    pause: Arc<PauseClock>,
     /// Fixed at the first start; later desktop-size changes are letterboxed.
     output_size: Option<(u32, u32)>,
     converter: Option<VideoConverter>,
@@ -46,12 +54,19 @@ pub struct VideoSink {
 }
 
 impl VideoSink {
-    pub fn new(mode: Mode, crop: Option<Region>, origin_qpc: i64, qpc_freq: i64) -> Self {
+    pub fn new(
+        mode: Mode,
+        crop: Option<Region>,
+        origin_qpc: i64,
+        qpc_freq: i64,
+        pause: Arc<PauseClock>,
+    ) -> Self {
         Self {
             mode,
             crop,
             origin_qpc,
             qpc_freq,
+            pause,
             output_size: None,
             converter: None,
             device: None,
@@ -65,10 +80,12 @@ impl VideoSink {
         }
     }
 
-    /// Finalises the current file (if recording).
+    /// Finalises the current file (if recording). The last frame lasts until now.
     pub fn finish(&mut self) -> Result<()> {
         if let Some(mut enc) = self.encoder.take() {
-            enc.finish().context("finalising recording")?;
+            let now = capture::sys::qpc_now();
+            enc.finish_at(now, self.pause.paused_ticks(now))
+                .context("finalising recording")?;
         }
         Ok(())
     }
@@ -91,7 +108,8 @@ impl VideoSink {
         };
         if let Some(mut old) = self.encoder.take() {
             // Device changed (driver reset): close this file, continue in a new one.
-            if let Err(e) = old.finish() {
+            let now = capture::sys::qpc_now();
+            if let Err(e) = old.finish_at(now, self.pause.paused_ticks(now)) {
                 warn!(error = %e, "finalising previous segment failed");
             }
         }
@@ -105,13 +123,26 @@ impl VideoSink {
             quality: cfg.quality,
             gop_seconds: 2,
         };
-        let enc = EncoderSession::start(
+        // Later segments start their own timeline at zero.
+        let origin = if self.segment == 1 {
+            self.origin_qpc
+        } else {
+            capture::sys::qpc_now()
+        };
+        let audio_configs = cfg.audio.as_ref().map_or(&[][..], |(c, _)| c.as_slice());
+        let mut enc = EncoderSession::start(
             device.device(),
             &path,
             settings,
-            self.origin_qpc,
+            audio_configs,
+            origin,
             self.qpc_freq,
         )?;
+        if let Some((_, targets)) = &cfg.audio {
+            let _ = targets.send(AudioTargets {
+                ports: enc.take_audio_ports(),
+            });
+        }
         self.encoder = Some(enc);
         Ok(())
     }
@@ -198,6 +229,9 @@ impl FrameSink for VideoSink {
                 let Some(enc) = self.encoder.as_mut() else {
                     return;
                 };
+                if self.pause.is_paused() {
+                    return;
+                }
                 // Pool empty = encoder behind: drop this frame (counted).
                 let Some(frame) = enc.acquire_frame() else {
                     return;
@@ -205,7 +239,8 @@ impl FrameSink for VideoSink {
                 match conv.convert(texture, &frame.texture, frame.subresource) {
                     Ok(()) => {
                         self.converted += 1;
-                        enc.submit(frame, info.last_present_qpc, 0);
+                        let paused = self.pause.paused_ticks(info.last_present_qpc);
+                        enc.submit(frame, info.last_present_qpc, paused);
                     }
                     Err(e) => self.note_error(&e),
                 }
@@ -228,12 +263,6 @@ impl FrameSink for VideoSink {
                     self.failure = Some(e.context("frame dump"));
                 }
             }
-        }
-    }
-
-    fn on_idle(&mut self, now_qpc: i64) {
-        if let Some(enc) = self.encoder.as_mut() {
-            enc.idle(now_qpc, 0);
         }
     }
 

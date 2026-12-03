@@ -41,6 +41,14 @@ impl MmcssGuard {
             .win_context("AvSetMmThreadCharacteristicsW(\"Capture\")")?;
         Ok(Self(handle))
     }
+
+    pub fn register_audio_thread() -> Result<Self, CaptureError> {
+        let mut task_index = 0u32;
+        // SAFETY: static wide string; valid out-pointer.
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task_index) }
+            .win_context("AvSetMmThreadCharacteristicsW(\"Audio\")")?;
+        Ok(Self(handle))
+    }
 }
 
 impl Drop for MmcssGuard {

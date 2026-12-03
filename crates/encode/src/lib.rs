@@ -1,20 +1,35 @@
-//! Hardware video encoding via the Media Foundation Sink Writer into
-//! fragmented MP4. Frames arrive as D3D11 textures from MF's own sample pool
-//! (written by the video processor), so nothing leaves the GPU.
+//! Hardware video + AAC audio encoding into fragmented MP4.
 //!
-//! Threads: the capture thread allocates/fills/submits samples; a dedicated
-//! writer thread calls `WriteSample`/`Finalize` so the capture thread never
-//! blocks on encoding or disk I/O.
+//! Frames arrive as D3D11 textures from Media Foundation's sample pool
+//! (written by the video processor) and go straight to the hardware encoder
+//! MFT, so nothing leaves the GPU until it is compressed. We drive the MFT
+//! ourselves (no Sink Writer) and write the MP4 with our own muxer, because
+//! Windows' fragmented-MP4 sink loses time with variable frame rate (see
+//! CLAUDE.md gotchas), and the replay buffer needs the encoded packets.
+//!
+//! Threads:
+//! - capture thread: allocates pool samples, converts into them, submits;
+//! - `encoder`: feeds the asynchronous MFT and collects its output;
+//! - `mft-events`: blocks on the MFT's event queue, forwards events;
+//! - `mp4-writer`: muxes packets and does all file I/O;
+//! - audio thread (app): encodes AAC through its [`AudioPort`]s.
 
+pub mod bitstream;
+mod mft;
+pub mod mp4;
 pub mod settings;
 pub mod timing;
 
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use tracing::{info, warn};
-use windows::core::{Interface, GUID, PCWSTR, VARIANT};
+use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
 };
@@ -22,8 +37,17 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
+use bitstream::ParamSets;
+use mft::{AacEncoder, EncoderEvent, HwVideoEncoder};
+use mp4::{Mp4Writer, MuxStats, TrackKind, TrackSpec};
 pub use settings::{Codec, VideoSettings};
+use timing::hns_to_timescale;
 pub use timing::Timeline;
+
+/// MP4 timescale of the video track.
+pub const VIDEO_TIMESCALE: u32 = 90_000;
+/// AAC-LC frame length in samples per channel.
+const AAC_FRAME: u32 = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {
@@ -34,17 +58,23 @@ pub enum EncodeError {
         source: windows::core::Error,
     },
     #[error(
-        "Media Foundation picked a software encoder ({0}). Refusing: on this CPU it \
+        "no hardware encoder available ({0}). Refusing a software encoder: on this CPU it \
          would cost far more than the performance budget. Check the Intel graphics driver."
     )]
     SoftwareEncoder(String),
-    #[error("could not identify the {0} encoder Media Foundation loaded")]
+    #[error("could not find the {0} encoder")]
     EncoderUnknown(&'static str),
-    #[error("writer thread: {0}")]
-    Thread(String),
+    #[error("{context}: {source}")]
+    Io {
+        context: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{0} thread: {1}")]
+    Thread(&'static str, String),
 }
 
-trait Ctx<T> {
+pub(crate) trait Ctx<T> {
     fn ctx(self, context: &'static str) -> Result<T, EncodeError>;
 }
 
@@ -56,8 +86,8 @@ impl<T> Ctx<T> for windows::core::Result<T> {
 
 /// Moves an MF/COM object to another thread.
 struct Sendable<T>(T);
-// SAFETY: only used for Media Foundation objects (sink writer, samples), which
-// are free-threaded; every thread touching them joins the MTA first.
+// SAFETY: only used for Media Foundation samples, which are free-threaded;
+// every thread touching them joins the MTA first.
 unsafe impl<T> Send for Sendable<T> {}
 
 /// Joins the calling thread to the multithreaded COM apartment. Idempotent.
@@ -96,7 +126,7 @@ pub fn local_timestamp() -> String {
     )
 }
 
-/// What Media Foundation actually loaded and which settings it accepted.
+/// Which encoder was loaded and which settings it accepted.
 #[derive(Debug, Clone, Default)]
 pub struct EncoderInfo {
     pub name: String,
@@ -114,64 +144,140 @@ pub struct VideoFrame {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct WriterStats {
-    pub video_written: u64,
-    pub stream_ticks: u64,
-    pub write_errors: u64,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
 pub struct SubmitStats {
     pub submitted: u64,
     /// Encoder pool exhausted: the encoder is behind. Frame dropped.
     pub pool_empty: u64,
-    /// Writer queue full: frame dropped.
-    pub queue_full: u64,
 }
 
-enum Msg {
-    Sample {
-        stream: u32,
-        sample: Sendable<IMFSample>,
-    },
-    Tick {
-        stream: u32,
-        hns: i64,
-    },
-    Finish,
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EncoderStats {
+    pub frames_in: u64,
+    pub packets_out: u64,
+    pub keyframes: u64,
+    pub errors: u64,
 }
 
-/// Queue between capture and writer threads. Bounded: the sample pool limits
-/// in-flight frames anyway.
-const QUEUE: usize = 16;
-/// Encoder sample pool: enough for the encoder's lookahead plus the queue.
+/// One AAC track, fed with 16-bit interleaved PCM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioStreamConfig {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+impl AudioStreamConfig {
+    /// AAC-LC bytes/s the MS encoder accepts: 12000/16000/20000/24000.
+    fn aac_bytes_per_sec(&self) -> u32 {
+        if self.channels >= 2 {
+            24_000 // 192 kbit/s
+        } else {
+            16_000 // 128 kbit/s
+        }
+    }
+}
+
+enum EncMsg {
+    Frame(Sendable<IMFSample>),
+    Event(EncoderEvent),
+    EventsClosed,
+    /// Drain and stop. Payload: end of the video track (100 ns), if known.
+    Finish(Option<i64>),
+}
+
+enum WriterMsg {
+    VideoConfig(Vec<u8>),
+    Packet {
+        track: usize,
+        pts: i64,
+        key: bool,
+        data: Vec<u8>,
+    },
+    /// Payload: end of the video track in [`VIDEO_TIMESCALE`] units.
+    Finish(Option<i64>),
+}
+
+/// Encoder sample pool. It bounds frames in flight: when the encoder falls
+/// behind, the pool runs dry and frames are dropped (counted) instead of
+/// queueing up latency and memory.
 const POOL_INITIAL: u32 = 4;
 const POOL_MAX: u32 = 10;
-/// Send a stream tick when no video arrived for this long (static desktop),
-/// so the muxer doesn't wait on the video stream.
-const IDLE_TICK_HNS: i64 = 10_000_000;
+/// How long finishing waits for the encoder to drain.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Encodes PCM for one audio track and sends AAC frames to the file.
+pub struct AudioPort {
+    encoder: AacEncoder,
+    tx: Sender<WriterMsg>,
+    track: usize,
+    config: AudioStreamConfig,
+    /// Track time (samples) of the next AAC frame.
+    next_pts: Option<i64>,
+    errors: u64,
+    /// QPC of time zero for this file (shared with video).
+    pub origin_qpc: i64,
+}
+
+impl AudioPort {
+    pub fn config(&self) -> AudioStreamConfig {
+        self.config
+    }
+
+    /// Encodes `pcm` (interleaved i16), which starts at frame `start_frame`
+    /// of the track's continuous timeline. Returns false once the file is
+    /// finished.
+    pub fn send(&mut self, pcm: &[i16], start_frame: u64) -> bool {
+        if pcm.is_empty() {
+            return true;
+        }
+        let rate = i128::from(self.config.sample_rate.max(1));
+        let frames = (pcm.len() / usize::from(self.config.channels.max(1))) as i128;
+        let time = (i128::from(start_frame) * 10_000_000 / rate) as i64;
+        let duration = (frames * 10_000_000 / rate) as i64;
+        let next = self.next_pts.get_or_insert(start_frame as i64);
+        let (tx, track) = (&self.tx, self.track);
+        let mut open = true;
+        let result = self.encoder.encode(pcm, time, duration, |frame| {
+            let msg = WriterMsg::Packet {
+                track,
+                pts: *next,
+                key: true,
+                data: frame.to_vec(),
+            };
+            open &= tx.send(msg).is_ok();
+            *next += i64::from(AAC_FRAME);
+        });
+        if let Err(e) = result {
+            self.errors += 1;
+            if self.errors == 1 {
+                warn!(error = %e, "AAC encoding failed; dropping audio (further failures only counted)");
+            }
+        }
+        open
+    }
+}
 
 pub struct EncoderSession {
     path: PathBuf,
     info: EncoderInfo,
-    settings: VideoSettings,
-    video_stream: u32,
     allocator: IMFVideoSampleAllocatorEx,
     _manager: IMFDXGIDeviceManager,
-    tx: SyncSender<Msg>,
-    thread: Option<JoinHandle<Result<WriterStats, EncodeError>>>,
+    enc_tx: Sender<EncMsg>,
+    enc_thread: Option<JoinHandle<EncoderStats>>,
+    writer_thread: Option<JoinHandle<Result<MuxStats, EncodeError>>>,
     timeline: Timeline,
-    last_activity_hns: i64,
+    ports: Vec<AudioPort>,
+    origin_qpc: i64,
     pub stats: SubmitStats,
 }
 
 impl EncoderSession {
-    /// Builds the sink writer on `device`, configures the hardware encoder
-    /// and starts the writer thread. `origin_qpc` is time zero of the file.
+    /// Creates the file, configures the hardware encoder (and an AAC encoder
+    /// per audio track) and starts the threads. `origin_qpc` is time zero.
     pub fn start(
         device: &ID3D11Device,
         path: &Path,
         settings: VideoSettings,
+        audio: &[AudioStreamConfig],
         origin_qpc: i64,
         qpc_freq: i64,
     ) -> Result<Self, EncodeError> {
@@ -185,65 +291,9 @@ impl EncoderSession {
         // SAFETY: valid manager and device; token from creation.
         unsafe { manager.ResetDevice(device, token) }.ctx("IMFDXGIDeviceManager::ResetDevice")?;
 
-        // --- sink writer ----------------------------------------------------
-        let attrs = create_attributes(8)?;
-        // SAFETY: valid attribute store; GUID pointers are to constants.
-        unsafe {
-            attrs
-                .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
-                .ctx("set MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS")?;
-            attrs
-                .SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager)
-                .ctx("set MF_SINK_WRITER_D3D_MANAGER")?;
-            attrs
-                .SetGUID(
-                    &MF_TRANSCODE_CONTAINERTYPE,
-                    &MFTranscodeContainerType_FMPEG4,
-                )
-                .ctx("set fragmented MP4 container")?;
-            // We bound in-flight frames ourselves (pool + queue); never block.
-            attrs
-                .SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)
-                .ctx("set MF_SINK_WRITER_DISABLE_THROTTLING")?;
-            attrs
-                .SetUINT32(&MF_LOW_LATENCY, 1)
-                .ctx("set MF_LOW_LATENCY")?;
-        }
-        let wide: Vec<u16> = path.as_os_str().encode_wide_nul();
-        // SAFETY: `wide` is NUL-terminated and outlives the call.
-        let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, &attrs) }
-            .ctx("MFCreateSinkWriterFromURL")?;
-
-        // --- media types ----------------------------------------------------
-        let subtype = match settings.codec {
-            Codec::H264 => MFVideoFormat_H264,
-            Codec::Hevc => MFVideoFormat_HEVC,
-        };
-        let out_type = video_type(&settings, &subtype)?;
-        // SAFETY: valid media type.
-        unsafe {
-            out_type
-                .SetUINT32(&MF_MT_AVG_BITRATE, settings.fallback_bitrate())
-                .ctx("set MF_MT_AVG_BITRATE")?;
-            let profile = match settings.codec {
-                Codec::H264 => eAVEncH264VProfile_High.0 as u32,
-                Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
-            };
-            out_type
-                .SetUINT32(&MF_MT_MPEG2_PROFILE, profile)
-                .ctx("set MF_MT_MPEG2_PROFILE")?;
-        }
-        // SAFETY: valid writer and media type.
-        let video_stream =
-            unsafe { writer.AddStream(&out_type) }.ctx("IMFSinkWriter::AddStream")?;
-        let in_type = video_type(&settings, &MFVideoFormat_NV12)?;
-        // SAFETY: valid writer, stream index and media type.
-        unsafe { writer.SetInputMediaType(video_stream, &in_type, None) }
-            .ctx("IMFSinkWriter::SetInputMediaType (NV12)")?;
-
-        // --- encoder settings + identity -----------------------------------
-        let mut info = configure_encoder(&writer, video_stream, &settings);
-        identify_encoder(&writer, video_stream, &mut info, settings.codec)?;
+        // --- encoders -------------------------------------------------------
+        let (encoder, events) = HwVideoEncoder::create(&manager, &settings)?;
+        let info = encoder.info.clone();
         info!(
             encoder = %info.name,
             hardware = info.hardware,
@@ -255,62 +305,115 @@ impl EncoderSession {
             rejected = ?info.rejected,
             "video encoder configured"
         );
-        if !info.hardware {
-            return Err(EncodeError::SoftwareEncoder(info.name));
-        }
-
-        // SAFETY: valid writer with all streams configured.
-        unsafe { writer.BeginWriting() }.ctx("IMFSinkWriter::BeginWriting")?;
+        let aac: Vec<AacEncoder> = audio
+            .iter()
+            .map(AacEncoder::create)
+            .collect::<Result<_, _>>()?;
 
         // --- sample pool ----------------------------------------------------
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: valid IID and out-pointer; on success raw is an owned
-        // IMFVideoSampleAllocatorEx reference.
-        let allocator = unsafe {
-            MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)
-                .ctx("MFCreateVideoSampleAllocatorEx")?;
-            IMFVideoSampleAllocatorEx::from_raw(raw)
-        };
-        let pool_attrs = create_attributes(2)?;
-        // SAFETY: valid objects; constants as keys.
-        unsafe {
-            pool_attrs
-                .SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)
-                .ctx("set MF_SA_D3D11_BINDFLAGS")?;
-            allocator
-                .SetDirectXManager(&manager)
-                .ctx("allocator SetDirectXManager")?;
-            allocator
-                .InitializeSampleAllocatorEx(POOL_INITIAL, POOL_MAX, &pool_attrs, &in_type)
-                .ctx("InitializeSampleAllocatorEx")?;
+        let allocator = create_pool(&manager, &settings)?;
+
+        // --- file + threads -------------------------------------------------
+        let file = File::create(path).map_err(|source| EncodeError::Io {
+            context: "creating the output file",
+            source,
+        })?;
+        let mut specs = vec![TrackSpec {
+            kind: TrackKind::Video {
+                codec: settings.codec,
+                width: settings.width,
+                height: settings.height,
+                config: Vec::new(), // filled from the first keyframe
+            },
+            timescale: VIDEO_TIMESCALE,
+            default_duration: VIDEO_TIMESCALE / settings.fps.max(1),
+        }];
+        for a in audio {
+            specs.push(TrackSpec {
+                kind: TrackKind::Audio {
+                    sample_rate: a.sample_rate,
+                    channels: a.channels,
+                    asc: bitstream::aac_audio_specific_config(a.sample_rate, a.channels).to_vec(),
+                    bitrate: a.aac_bytes_per_sec() * 8,
+                },
+                timescale: a.sample_rate,
+                default_duration: AAC_FRAME,
+            });
         }
 
-        // --- writer thread --------------------------------------------------
-        let (tx, rx) = mpsc::sync_channel(QUEUE);
-        let writer = Sendable(writer);
-        let thread = std::thread::Builder::new()
-            .name("mf-writer".into())
-            .spawn(move || writer_loop(writer, rx))
-            .map_err(|e| EncodeError::Thread(e.to_string()))?;
+        let (writer_tx, writer_rx) = mpsc::channel();
+        let (recycle_tx, recycle_rx) = mpsc::channel();
+        let writer_thread = std::thread::Builder::new()
+            .name("mp4-writer".into())
+            .spawn(move || writer_loop(file, specs, writer_rx, recycle_tx))
+            .map_err(|e| EncodeError::Thread("mp4-writer", e.to_string()))?;
+
+        let (enc_tx, enc_rx) = mpsc::channel();
+        let pump_tx = enc_tx.clone();
+        std::thread::Builder::new()
+            .name("mft-events".into())
+            .spawn(move || {
+                com_init_mta();
+                // Ends when the MFT shuts down or the encoder thread is gone.
+                while let Some(ev) = events.next() {
+                    if pump_tx.send(EncMsg::Event(ev)).is_err() {
+                        return;
+                    }
+                }
+                let _ = pump_tx.send(EncMsg::EventsClosed);
+            })
+            .map_err(|e| EncodeError::Thread("mft-events", e.to_string()))?;
+
+        let codec = settings.codec;
+        let enc_writer = writer_tx.clone();
+        let enc_thread = std::thread::Builder::new()
+            .name("encoder".into())
+            .spawn(move || encoder_loop(encoder, codec, enc_rx, enc_writer, recycle_rx))
+            .map_err(|e| EncodeError::Thread("encoder", e.to_string()))?;
+
+        let ports = aac
+            .into_iter()
+            .zip(audio)
+            .enumerate()
+            .map(|(i, (encoder, &config))| AudioPort {
+                encoder,
+                tx: writer_tx.clone(),
+                track: i + 1,
+                config,
+                next_pts: None,
+                errors: 0,
+                origin_qpc,
+            })
+            .collect();
 
         info!(path = %path.display(), "recording started");
         Ok(Self {
             path: path.to_path_buf(),
             info,
-            settings,
-            video_stream,
             allocator,
             _manager: manager,
-            tx,
-            thread: Some(thread),
+            enc_tx,
+            enc_thread: Some(enc_thread),
+            writer_thread: Some(writer_thread),
             timeline: Timeline::new(origin_qpc, qpc_freq),
-            last_activity_hns: 0,
+            ports,
+            origin_qpc,
             stats: SubmitStats::default(),
         })
     }
 
     pub fn info(&self) -> &EncoderInfo {
         &self.info
+    }
+
+    pub fn origin_qpc(&self) -> i64 {
+        self.origin_qpc
+    }
+
+    /// The audio ports, one per configured track, in order. Hand them to
+    /// the audio thread; callable once.
+    pub fn take_audio_ports(&mut self) -> Vec<AudioPort> {
+        std::mem::take(&mut self.ports)
     }
 
     pub fn path(&self) -> &Path {
@@ -332,8 +435,8 @@ impl EncoderSession {
         // SAFETY: allocator samples have one IMFDXGIBuffer wrapping a texture.
         unsafe {
             let buffer = sample.GetBufferByIndex(0).ok()?;
-            // Pool buffers start with a current length of 0; the sink writer
-            // rejects such samples with E_INVALIDARG. The texture is always full.
+            // Pool buffers start with a current length of 0, which encoders
+            // may reject. The texture is always full.
             if buffer.GetCurrentLength().ok()? == 0 {
                 buffer.SetCurrentLength(buffer.GetMaxLength().ok()?).ok()?;
             }
@@ -350,80 +453,67 @@ impl EncoderSession {
         }
     }
 
-    /// Stamps the frame with its present time and queues it for the writer.
+    /// Stamps the frame with its present time and hands it to the encoder
+    /// thread. Never blocks.
     #[inline]
     pub fn submit(&mut self, frame: VideoFrame, present_qpc: i64, paused_ticks: i64) {
         let hns = self.timeline.to_hns(present_qpc, paused_ticks);
-        // SAFETY: valid sample.
-        let stamped = unsafe {
-            frame.sample.SetSampleTime(hns).is_ok()
-                && frame
-                    .sample
-                    .SetSampleDuration(self.settings.frame_duration_hns())
-                    .is_ok()
-        };
-        if !stamped {
-            return;
-        }
-        let msg = Msg::Sample {
-            stream: self.video_stream,
-            sample: Sendable(frame.sample),
-        };
-        match self.tx.try_send(msg) {
-            Ok(()) => {
-                self.stats.submitted += 1;
-                self.last_activity_hns = hns;
-            }
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.stats.queue_full += 1;
-            }
+        if mft::set_sample_time(&frame.sample, hns, 1)
+            && self
+                .enc_tx
+                .send(EncMsg::Frame(Sendable(frame.sample)))
+                .is_ok()
+        {
+            self.stats.submitted += 1;
         }
     }
 
-    /// Call when capture is idle (no desktop change). Sends at most one
-    /// stream tick per second so the muxer knows the gap is intentional.
-    pub fn idle(&mut self, now_qpc: i64, paused_ticks: i64) {
-        let Some(last) = self.timeline.last_hns() else {
-            return;
-        };
-        let mut probe = self.timeline;
-        let now = probe.to_hns(now_qpc, paused_ticks);
-        if now - self.last_activity_hns >= IDLE_TICK_HNS && now > last {
-            let msg = Msg::Tick {
-                stream: self.video_stream,
-                hns: now,
-            };
-            if self.tx.try_send(msg).is_ok() {
-                self.last_activity_hns = now;
-            }
-        }
+    /// Drains the encoder and finalises the file; the last frame lasts until
+    /// `end_qpc` (the stop time). Blocks until the file is complete.
+    pub fn finish_at(&mut self, end_qpc: i64, paused_ticks: i64) -> Result<MuxStats, EncodeError> {
+        let end = self.timeline.peek_hns(end_qpc, paused_ticks);
+        let end = self.timeline.last_hns().map(|last| end.max(last + 1));
+        self.finish_inner(end)
     }
 
-    /// Flushes and finalises the file. Blocks until the writer is done.
-    pub fn finish(&mut self) -> Result<WriterStats, EncodeError> {
-        let Some(thread) = self.thread.take() else {
-            return Ok(WriterStats::default());
+    /// Like [`finish_at`](Self::finish_at) without a stop time: the last
+    /// frame gets the nominal frame duration.
+    pub fn finish(&mut self) -> Result<MuxStats, EncodeError> {
+        self.finish_inner(None)
+    }
+
+    fn finish_inner(&mut self, end_hns: Option<i64>) -> Result<MuxStats, EncodeError> {
+        let (Some(enc), Some(writer)) = (self.enc_thread.take(), self.writer_thread.take()) else {
+            return Ok(MuxStats::default());
         };
-        let _ = self.tx.send(Msg::Finish);
-        let stats = thread
+        let _ = self.enc_tx.send(EncMsg::Finish(end_hns));
+        let enc_stats = enc
             .join()
-            .map_err(|_| EncodeError::Thread("panicked".into()))??;
+            .map_err(|_| EncodeError::Thread("encoder", "panicked".into()))?;
+        self.ports.clear();
+        let mux = writer
+            .join()
+            .map_err(|_| EncodeError::Thread("mp4-writer", "panicked".into()))??;
         info!(
             path = %self.path.display(),
-            frames = stats.video_written,
-            stream_ticks = stats.stream_ticks,
-            write_errors = stats.write_errors,
+            frames_submitted = self.stats.submitted,
             pool_empty_drops = self.stats.pool_empty,
-            queue_full_drops = self.stats.queue_full,
+            frames_encoded = enc_stats.frames_in,
+            video_packets = enc_stats.packets_out,
+            keyframes = enc_stats.keyframes,
+            encoder_errors = enc_stats.errors,
+            fragments = mux.fragments,
+            samples = mux.samples,
+            bytes = mux.bytes,
             "recording finalised"
         );
-        Ok(stats)
+        Ok(mux)
     }
 }
 
 impl Drop for EncoderSession {
     fn drop(&mut self) {
-        if self.thread.is_some() {
+        if self.enc_thread.is_some() {
             if let Err(e) = self.finish() {
                 warn!(error = %e, "finalising recording failed");
             }
@@ -431,217 +521,236 @@ impl Drop for EncoderSession {
     }
 }
 
-fn writer_loop(
-    writer: Sendable<IMFSinkWriter>,
-    rx: Receiver<Msg>,
-) -> Result<WriterStats, EncodeError> {
+fn create_pool(
+    manager: &IMFDXGIDeviceManager,
+    s: &VideoSettings,
+) -> Result<IMFVideoSampleAllocatorEx, EncodeError> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: valid IID and out-pointer; on success raw is an owned
+    // IMFVideoSampleAllocatorEx reference.
+    let allocator = unsafe {
+        MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)
+            .ctx("MFCreateVideoSampleAllocatorEx")?;
+        IMFVideoSampleAllocatorEx::from_raw(raw)
+    };
+    let attrs = create_attributes(2)?;
+    let nv12 = mft::nv12_type(s)?;
+    // SAFETY: valid objects; constants as keys.
+    unsafe {
+        attrs
+            .SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)
+            .ctx("set MF_SA_D3D11_BINDFLAGS")?;
+        allocator
+            .SetDirectXManager(manager)
+            .ctx("allocator SetDirectXManager")?;
+        allocator
+            .InitializeSampleAllocatorEx(POOL_INITIAL, POOL_MAX, &attrs, &nv12)
+            .ctx("InitializeSampleAllocatorEx")?;
+    }
+    Ok(allocator)
+}
+
+fn note_error(stats: &mut EncoderStats, e: &dyn std::fmt::Display) {
+    stats.errors += 1;
+    if stats.errors == 1 {
+        warn!(error = %e, "video encoder error (further errors only counted)");
+    }
+}
+
+/// Feeds the asynchronous MFT: frames wait in `queue` until the MFT asks for
+/// input; each HaveOutput event yields one packet for the writer.
+fn encoder_loop(
+    encoder: HwVideoEncoder,
+    codec: Codec,
+    rx: Receiver<EncMsg>,
+    writer: Sender<WriterMsg>,
+    recycle: Receiver<Vec<u8>>,
+) -> EncoderStats {
     com_init_mta();
-    let writer = writer.0;
-    let mut stats = WriterStats::default();
-    // Ends on Finish or when the session is dropped (channel closed).
-    while let Ok(msg) = rx.recv() {
+    let mut stats = EncoderStats::default();
+    let mut queue: VecDeque<Sendable<IMFSample>> = VecDeque::with_capacity(POOL_MAX as usize);
+    let mut credits = 0u32;
+    let mut params = ParamSets::default();
+    let mut config_sent = false;
+    let mut finishing: Option<Option<i64>> = None;
+    let mut draining = false;
+
+    loop {
+        let msg = if finishing.is_some() {
+            match rx.recv_timeout(DRAIN_TIMEOUT) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => {
+                    warn!("encoder did not finish draining in time; closing the file anyway");
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        };
         match msg {
-            Msg::Sample { stream, sample } => {
-                // SAFETY: valid writer, stream index and sample.
-                match unsafe { writer.WriteSample(stream, &sample.0) } {
-                    Ok(()) => stats.video_written += 1,
-                    Err(e) => {
-                        stats.write_errors += 1;
-                        if stats.write_errors == 1 {
-                            warn!(error = %e, "WriteSample failed (further failures only counted)");
+            EncMsg::Frame(s) => queue.push_back(s),
+            EncMsg::Event(EncoderEvent::NeedInput) => credits += 1,
+            EncMsg::Event(EncoderEvent::HaveOutput) => match encoder.output() {
+                Ok(Some(sample)) => {
+                    let packet = mft::with_sample_bytes(&sample, |bytes, meta| {
+                        let mut data = recycle.try_recv().unwrap_or_default();
+                        data.clear();
+                        let key = bitstream::annexb_to_mp4(codec, bytes, &mut data, &mut params)
+                            || meta.clean_point;
+                        (data, key, meta.time_hns)
+                    });
+                    match packet {
+                        Ok((data, key, time)) => {
+                            if !config_sent {
+                                if let Some(cfg) = params.decoder_config(codec) {
+                                    let _ = writer.send(WriterMsg::VideoConfig(cfg));
+                                    config_sent = true;
+                                }
+                            }
+                            if !data.is_empty() {
+                                stats.packets_out += 1;
+                                stats.keyframes += u64::from(key);
+                                let _ = writer.send(WriterMsg::Packet {
+                                    track: 0,
+                                    pts: hns_to_timescale(time, VIDEO_TIMESCALE),
+                                    key,
+                                    data,
+                                });
+                            }
                         }
+                        Err(e) => note_error(&mut stats, &e),
                     }
                 }
+                Ok(None) => {}
+                Err(e) => note_error(&mut stats, &e),
+            },
+            EncMsg::Event(EncoderEvent::DrainComplete) => break,
+            EncMsg::Event(EncoderEvent::Other) => {}
+            EncMsg::EventsClosed => break,
+            EncMsg::Finish(end) => finishing = Some(end),
+        }
+        while credits > 0 {
+            let Some(s) = queue.pop_front() else { break };
+            credits -= 1;
+            match encoder.input(&s.0) {
+                Ok(()) => stats.frames_in += 1,
+                Err(e) => note_error(&mut stats, &e),
             }
-            Msg::Tick { stream, hns } => {
-                // SAFETY: valid writer and stream.
-                if unsafe { writer.SendStreamTick(stream, hns) }.is_ok() {
-                    stats.stream_ticks += 1;
-                }
+        }
+        if finishing.is_some() && queue.is_empty() && !draining {
+            draining = true;
+            if let Err(e) = encoder.drain() {
+                note_error(&mut stats, &e);
+                break;
             }
-            Msg::Finish => break,
         }
     }
-    // SAFETY: valid writer; no more samples follow.
-    unsafe { writer.Finalize() }.ctx("IMFSinkWriter::Finalize")?;
+    encoder.shutdown();
+    let end = finishing
+        .flatten()
+        .map(|hns| hns_to_timescale(hns, VIDEO_TIMESCALE));
+    let _ = writer.send(WriterMsg::Finish(end));
+    stats
+}
+
+fn io_err(context: &'static str) -> impl Fn(std::io::Error) -> EncodeError {
+    move |source| EncodeError::Io { context, source }
+}
+
+/// Owns the file. Packets that arrive before the video decoder config
+/// (known from the first keyframe) are held until the header can be written.
+fn writer_loop(
+    file: File,
+    mut specs: Vec<TrackSpec>,
+    rx: Receiver<WriterMsg>,
+    recycle: Sender<Vec<u8>>,
+) -> Result<MuxStats, EncodeError> {
+    let mut file = Some(file);
+    let mut mux: Option<Mp4Writer<BufWriter<File>>> = None;
+    let mut early: Vec<(usize, i64, bool, Vec<u8>)> = Vec::new();
+    let mut failure: Option<EncodeError> = None;
+    let mut end = None;
+
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            WriterMsg::VideoConfig(cfg) => {
+                if mux.is_some() {
+                    continue;
+                }
+                if let TrackKind::Video { config, .. } = &mut specs[0].kind {
+                    *config = cfg;
+                }
+                let Some(f) = file.take() else { continue };
+                match Mp4Writer::new(BufWriter::with_capacity(1 << 20, f), specs.clone()) {
+                    Ok(mut m) => {
+                        for (track, pts, key, data) in early.drain(..) {
+                            if let Err(e) = m.push(track, pts, &data, key) {
+                                failure.get_or_insert(io_err("writing the recording")(e));
+                            }
+                        }
+                        mux = Some(m);
+                    }
+                    Err(e) => failure = Some(io_err("writing the MP4 header")(e)),
+                }
+            }
+            WriterMsg::Packet {
+                track,
+                pts,
+                key,
+                data,
+            } => match &mut mux {
+                Some(m) => {
+                    if failure.is_none() {
+                        if let Err(e) = m.push(track, pts, &data, key) {
+                            warn!(error = %e, "writing the recording failed; stopping the file");
+                            failure = Some(io_err("writing the recording")(e));
+                        }
+                    }
+                    if track == 0 {
+                        let _ = recycle.send(data);
+                    }
+                }
+                None if early.len() < 10_000 => early.push((track, pts, key, data)),
+                None => {}
+            },
+            WriterMsg::Finish(video_end) => {
+                end = video_end;
+                break;
+            }
+        }
+    }
+
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    let Some(m) = mux else {
+        warn!("no video was encoded; the file is empty");
+        return Ok(MuxStats::default());
+    };
+    let mut ends = vec![None; specs.len()];
+    ends[0] = end;
+    let (_, stats) = m
+        .finish(&ends)
+        .map_err(io_err("finalising the recording"))?;
     Ok(stats)
 }
 
-fn create_attributes(size: u32) -> Result<IMFAttributes, EncodeError> {
+pub(crate) fn create_attributes(size: u32) -> Result<IMFAttributes, EncodeError> {
     let mut attrs = None;
     // SAFETY: valid out-pointer.
     unsafe { MFCreateAttributes(&mut attrs, size) }.ctx("MFCreateAttributes")?;
     attrs.ok_or(EncodeError::EncoderUnknown("attribute store"))
 }
 
-fn pack(hi: u32, lo: u32) -> u64 {
-    (u64::from(hi) << 32) | u64::from(lo)
-}
-
-/// Video media type shared by encoder input (NV12) and output (H.264/HEVC):
-/// size, nominal rate, square pixels, progressive, BT.709 limited range.
-fn video_type(s: &VideoSettings, subtype: &GUID) -> Result<IMFMediaType, EncodeError> {
-    // SAFETY: plain attribute setters on a fresh media type.
-    unsafe {
-        let t = MFCreateMediaType().ctx("MFCreateMediaType")?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .ctx("set MF_MT_MAJOR_TYPE")?;
-        t.SetGUID(&MF_MT_SUBTYPE, subtype)
-            .ctx("set MF_MT_SUBTYPE")?;
-        t.SetUINT64(&MF_MT_FRAME_SIZE, pack(s.width, s.height))
-            .ctx("set MF_MT_FRAME_SIZE")?;
-        t.SetUINT64(&MF_MT_FRAME_RATE, pack(s.fps, 1))
-            .ctx("set MF_MT_FRAME_RATE")?;
-        t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))
-            .ctx("set MF_MT_PIXEL_ASPECT_RATIO")?;
-        t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-            .ctx("set MF_MT_INTERLACE_MODE")?;
-        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)
-            .ctx("set MF_MT_VIDEO_PRIMARIES")?;
-        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
-            .ctx("set MF_MT_TRANSFER_FUNCTION")?;
-        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)
-            .ctx("set MF_MT_YUV_MATRIX")?;
-        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
-            .ctx("set MF_MT_VIDEO_NOMINAL_RANGE")?;
-        Ok(t)
-    }
-}
-
-/// Applies the CLAUDE.md encoder settings through ICodecAPI, checking support
-/// first and recording what the MFT accepted. Never fails: unsupported
-/// settings are logged and skipped.
-fn configure_encoder(writer: &IMFSinkWriter, stream: u32, s: &VideoSettings) -> EncoderInfo {
-    let mut info = EncoderInfo {
-        rate_control: "encoder default",
-        ..Default::default()
-    };
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: GUID_NULL asks the sink writer for the encoder itself; on
-    // success `raw` is an owned ICodecAPI reference.
-    let api = unsafe {
-        match writer.GetServiceForStream(stream, &GUID::zeroed(), &ICodecAPI::IID, &mut raw) {
-            Ok(()) => ICodecAPI::from_raw(raw),
-            Err(e) => {
-                warn!(error = %e, "encoder exposes no ICodecAPI; using its defaults");
-                return info;
-            }
-        }
-    };
-    let mut set = |key: &GUID, value: VARIANT, name: &'static str| -> bool {
-        // SAFETY: valid ICodecAPI; key and value live for the call.
-        let ok = unsafe { api.IsSupported(key).is_ok() && api.SetValue(key, &value).is_ok() };
-        if ok {
-            info.applied.push(name);
-        } else {
-            info.rejected.push(name);
-        }
-        ok
-    };
-
-    let quality_mode = set(
-        &CODECAPI_AVEncCommonRateControlMode,
-        VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
-        "rate control: quality",
-    ) && set(
-        &CODECAPI_AVEncCommonQuality,
-        VARIANT::from(s.quality.clamp(1, 100)),
-        "quality level",
-    );
-    let rate_control = if quality_mode {
-        "quality"
-    } else if set(
-        &CODECAPI_AVEncCommonRateControlMode,
-        VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
-        "rate control: VBR fallback",
-    ) && set(
-        &CODECAPI_AVEncCommonMeanBitRate,
-        VARIANT::from(s.fallback_bitrate()),
-        "mean bitrate",
-    ) {
-        "VBR (quality mode unsupported)"
-    } else {
-        "encoder default"
-    };
-    // 0 = fastest.
-    set(
-        &CODECAPI_AVEncCommonQualityVsSpeed,
-        VARIANT::from(0u32),
-        "speed: fastest",
-    );
-    set(
-        &CODECAPI_AVLowLatencyMode,
-        VARIANT::from(true),
-        "low latency",
-    );
-    set(
-        &CODECAPI_AVEncMPVDefaultBPictureCount,
-        VARIANT::from(0u32),
-        "B-frames: 0",
-    );
-    set(
-        &CODECAPI_AVEncMPVGOPSize,
-        VARIANT::from(s.gop_frames()),
-        "GOP: 2 s",
-    );
-    info.rate_control = rate_control;
-    info
-}
-
-/// Finds the encoder MFT the sink writer loaded and whether it is hardware.
-fn identify_encoder(
-    writer: &IMFSinkWriter,
-    stream: u32,
-    info: &mut EncoderInfo,
-    codec: Codec,
-) -> Result<(), EncodeError> {
-    let ex: IMFSinkWriterEx = writer.cast().ctx("query IMFSinkWriterEx")?;
-    for index in 0u32..8 {
-        let mut category = GUID::zeroed();
-        let mut transform = None;
-        // SAFETY: valid writer; out-pointers live for the call. Fails past the last MFT.
-        if unsafe { ex.GetTransformForStream(stream, index, Some(&mut category), &mut transform) }
-            .is_err()
-        {
-            break;
-        }
-        if category != MFT_CATEGORY_VIDEO_ENCODER {
-            continue;
-        }
-        let Some(transform) = transform else { continue };
-        // SAFETY: valid transform.
-        let attrs = unsafe { transform.GetAttributes() }.ctx("IMFTransform::GetAttributes")?;
-        // Hardware MFTs must publish MFT_ENUM_HARDWARE_URL_Attribute.
-        // SAFETY: valid attribute store; constant key.
-        info.hardware = unsafe { attrs.GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute) }.is_ok();
-        let name = get_string(&attrs, &MFT_FRIENDLY_NAME_Attribute)
-            .or_else(|| get_string(&attrs, &MFT_ENUM_HARDWARE_URL_Attribute))
-            .unwrap_or_else(|| "unnamed encoder MFT".into());
-        info.name = match get_string(&attrs, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) {
-            Some(vendor) => format!("{name} ({vendor})"),
-            None => name,
-        };
-        return Ok(());
-    }
-    Err(EncodeError::EncoderUnknown(codec.name()))
-}
-
-fn get_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
+pub(crate) fn get_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
     let mut buf = [0u16; 256];
     let mut len = 0u32;
     // SAFETY: buffer and length out-pointer live for the call.
     unsafe { attrs.GetString(key, &mut buf, Some(&mut len)) }.ok()?;
     let len = (len as usize).min(buf.len());
     Some(String::from_utf16_lossy(&buf[..len]))
-}
-
-trait EncodeWideNul {
-    fn encode_wide_nul(&self) -> Vec<u16>;
-}
-
-impl EncodeWideNul for std::ffi::OsStr {
-    fn encode_wide_nul(&self) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        self.encode_wide().chain(std::iter::once(0)).collect()
-    }
 }

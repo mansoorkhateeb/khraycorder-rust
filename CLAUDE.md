@@ -119,7 +119,7 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - [ ] 1. Enumerate adapters/outputs; Desktop Duplication on the Intel adapter; log frame timings
 - [x] 2. Video Processor BGRA → NV12 on GPU; verify with a single-frame debug dump (`--dump-frame <path>`)
 - [x] 3. Hardware H.264 encode via MF Sink Writer to fragmented MP4 (video only); confirm "Video Encode" engine usage in Task Manager (on HD 620 it shows as "Video Decode", see gotchas)
-- [ ] 4. WASAPI loopback + mic audio with A/V sync
+- [x] 4. WASAPI loopback + mic audio with A/V sync (beeps exactly 1.00 s apart; AAC round-trip delay 0; ~70 ms audio-after-video in the flash/beep test, likely the test's own SoundPlayer latency)
 - [ ] 5. Cursor, region crop, window capture (WGC), HEVC, pause/resume
 - [ ] 6. Global hotkeys, tray icon, settings window, TOML config
 - [ ] 7. Replay buffer (encoded packets in RAM, save on hotkey)
@@ -135,6 +135,9 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - **Laptop power:** test on AC power and on battery. Quick Sync clocks drop on battery.
 - **Task Manager naming on HD 620 (measured):** Quick Sync encode shows up under the **"Video Decode"** engine, not "Video Encode". On Gen9 the same fixed-function media engine (VDBOX) does both. The encoder also uses a little of the **3D** engine (~0.8% at 1366x768, probably motion search on the shader units). Judge the budget by the 3D engine staying under 5%.
 - **MF sample pool buffers** start with a current length of 0. `WriteSample` then fails with E_INVALIDARG, so set the length to the buffer's maximum before submitting.
+- **Sink Writer fMP4 + VFR is broken (measured):** Windows' fragmented-MP4 sink writes no per-fragment start time and gives the last sample of each fragment a 1/fps duration, so with uneven frame times the video track shrinks (8 s recording → 6.5 s video). That's why we mux ourselves with `tfdt` per fragment.
+- **Keyframes with VFR:** GOP is counted in frames, so a quiet desktop gets a keyframe only every 10+ s. TODO (next): force a keyframe every 2 s of real time via `CODECAPI_AVEncVideoForceKeyFrame` in `encoder_loop`. Milestone 7 needs it.
+- **AAC MFT** rejects input samples without a timestamp (`MF_E_NO_SAMPLE_TIMESTAMP`).
 - **Encoder MFT name:** the Intel MFT publishes no friendly name, only its hardware URL and `VEN_8086`. That's enough to log and verify.
 
 ## Working style for Claude

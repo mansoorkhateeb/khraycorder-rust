@@ -28,6 +28,7 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "audio",
  "capture",
  "convert",
  "ctrlc",
@@ -36,6 +37,15 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "audio"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tracing",
+ "windows",
 ]
 
 [[package]]

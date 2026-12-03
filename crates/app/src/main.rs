@@ -1,6 +1,8 @@
 //! khraycorder — low-overhead screen recorder.
 
+mod audio_thread;
 mod debug_dump;
+mod pause;
 mod sink;
 
 use std::path::PathBuf;
@@ -34,6 +36,8 @@ OPTIONS:
     --duration <SECS>   Stop after SECS seconds (default: until Ctrl+C)
     --out <PATH>        Output file (default: %USERPROFILE%\\Videos\\khraycorder-<time>.mp4)
     --quality <N>       Encoder quality 1-100 (default: 70)
+    --no-audio          Don't record system audio (recorded by default)
+    --mic               Also record the default microphone (separate track)
     --dump-frame <PATH> Debug: convert one frame, write PATH.nv12 + PATH.png, exit
     -h, --help          Show this help
 
@@ -49,6 +53,8 @@ struct Args {
     out: Option<PathBuf>,
     codec: encode::Codec,
     quality: u32,
+    system_audio: bool,
+    mic: bool,
 }
 
 /// `Ok(None)` means help was printed.
@@ -62,6 +68,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
         out: None,
         codec: encode::Codec::H264,
         quality: 70,
+        system_audio: true,
+        mic: false,
     };
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -105,6 +113,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
                 }
                 out.quality = q;
             }
+            "--no-audio" => out.system_audio = false,
+            "--mic" => out.mic = true,
             "--dump-frame" => {
                 out.dump_frame = Some(PathBuf::from(value(&mut it, "--dump-frame")?));
             }
@@ -263,6 +273,28 @@ fn real_main(args: Args) -> Result<()> {
         output: args.output,
         fps: args.fps,
     };
+    let _mf = encode::MfRuntime::start().context("starting Media Foundation")?;
+    let freq = capture::sys::qpc_frequency()?;
+    let pause = Arc::new(pause::PauseClock::default());
+
+    // Audio first: the encoder needs the track formats when it starts.
+    let mut audio = None;
+    if args.dump_frame.is_none() && (args.system_audio || args.mic) {
+        let mut kinds = Vec::new();
+        if args.system_audio {
+            kinds.push(audio::SourceKind::System);
+        }
+        if args.mic {
+            kinds.push(audio::SourceKind::Microphone);
+        }
+        audio = Some(audio_thread::spawn(
+            kinds,
+            freq,
+            Arc::clone(&pause),
+            Arc::clone(&stop),
+        )?);
+    }
+
     let mode = match &args.dump_frame {
         Some(path) => sink::Mode::Dump(path.clone()),
         None => {
@@ -276,15 +308,19 @@ fn real_main(args: Args) -> Result<()> {
                 codec: args.codec,
                 quality: args.quality,
                 fps: args.fps,
+                audio: audio
+                    .as_ref()
+                    .map(|a| (a.configs.clone(), a.targets.clone())),
             })
         }
     };
     let capture_thread = {
         let stop = Arc::clone(&stop);
+        let pause = Arc::clone(&pause);
         thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let result = capture_thread_main(&cfg, mode, &stop);
+                let result = capture_thread_main(&cfg, mode, &stop, freq, pause);
                 // Signal through the flag, not is_finished(): this thread is
                 // still running when the main thread wakes.
                 stop.store(true, Ordering::SeqCst);
@@ -312,17 +348,25 @@ fn real_main(args: Args) -> Result<()> {
 
     let totals = capture_thread
         .join()
-        .map_err(|_| anyhow!("capture thread panicked"))??;
-    log_summary(&totals);
+        .map_err(|_| anyhow!("capture thread panicked"));
+    if let Some(a) = audio {
+        let _ = a.thread.join();
+    }
+    log_summary(&totals??);
     Ok(())
 }
 
 /// Body of the capture thread: MF runtime, sink, capture loop, finalise.
-fn capture_thread_main(cfg: &CaptureConfig, mode: sink::Mode, stop: &AtomicBool) -> Result<Report> {
-    let _mf = encode::MfRuntime::start().context("starting Media Foundation")?;
-    let freq = capture::sys::qpc_frequency()?;
+fn capture_thread_main(
+    cfg: &CaptureConfig,
+    mode: sink::Mode,
+    stop: &AtomicBool,
+    freq: i64,
+    pause: Arc<pause::PauseClock>,
+) -> Result<Report> {
+    encode::com_init_mta();
     let origin = capture::sys::qpc_now();
-    let mut sink = sink::VideoSink::new(mode, None, origin, freq);
+    let mut sink = sink::VideoSink::new(mode, None, origin, freq, pause);
     let result = capture::run(cfg, stop, &mut sink);
     // Finalise the file even if capture failed, so what was recorded is kept.
     let finished = sink.finish();
@@ -387,6 +431,8 @@ mod tests {
                 out: None,
                 codec: encode::Codec::H264,
                 quality: 70,
+                system_audio: true,
+                mic: false,
             }
         );
     }

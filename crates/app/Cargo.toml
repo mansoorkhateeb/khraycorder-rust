@@ -12,6 +12,7 @@ path = "src/main.rs"
 capture.workspace = true
 convert.workspace = true
 encode.workspace = true
+audio.workspace = true
 png = "0.17"
 anyhow.workspace = true
 tracing.workspace = true
