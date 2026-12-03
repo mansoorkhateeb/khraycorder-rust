@@ -118,7 +118,7 @@ Work one milestone at a time. Each must build, run and be verified before moving
 
 - [ ] 1. Enumerate adapters/outputs; Desktop Duplication on the Intel adapter; log frame timings
 - [x] 2. Video Processor BGRA → NV12 on GPU; verify with a single-frame debug dump (`--dump-frame <path>`)
-- [ ] 3. Hardware H.264 encode via MF Sink Writer to fragmented MP4 (video only); confirm "Video Encode" engine usage in Task Manager
+- [x] 3. Hardware H.264 encode via MF Sink Writer to fragmented MP4 (video only); confirm "Video Encode" engine usage in Task Manager (on HD 620 it shows as "Video Decode", see gotchas)
 - [ ] 4. WASAPI loopback + mic audio with A/V sync
 - [ ] 5. Cursor, region crop, window capture (WGC), HEVC, pause/resume
 - [ ] 6. Global hotkeys, tray icon, settings window, TOML config
@@ -133,6 +133,9 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - **Desktop Duplication** returns no frame when nothing changed. That's expected, not an error (it's how VFR works).
 - **Protected content** (DRM video, some UAC/secure-desktop moments) shows as black. Handle it without crashing.
 - **Laptop power:** test on AC power and on battery. Quick Sync clocks drop on battery.
+- **Task Manager naming on HD 620 (measured):** Quick Sync encode shows up under the **"Video Decode"** engine, not "Video Encode". On Gen9 the same fixed-function media engine (VDBOX) does both. The encoder also uses a little of the **3D** engine (~0.8% at 1366x768, probably motion search on the shader units). Judge the budget by the 3D engine staying under 5%.
+- **MF sample pool buffers** start with a current length of 0. `WriteSample` then fails with E_INVALIDARG, so set the length to the buffer's maximum before submitting.
+- **Encoder MFT name:** the Intel MFT publishes no friendly name, only its hardware URL and `VEN_8086`. That's enough to log and verify.
 
 ## Working style for Claude
 

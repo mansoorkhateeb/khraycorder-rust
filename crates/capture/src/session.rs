@@ -52,6 +52,9 @@ pub trait FrameSink {
     /// call. Hot path: must not allocate or block.
     fn on_frame(&mut self, texture: &ID3D11Texture2D, info: &FrameInfo);
 
+    /// No new desktop content this iteration (timeout or mouse-only update).
+    fn on_idle(&mut self, _now_qpc: i64) {}
+
     /// Polled once per loop iteration; `true` ends capture cleanly.
     fn finished(&self) -> bool {
         false
@@ -236,11 +239,15 @@ impl<S: FrameSink> Session<'_, S> {
         };
 
         match dup.acquire(ACQUIRE_TIMEOUT_MS) {
-            Ok(Acquired::Timeout) => self.stats.on_timeout(),
+            Ok(Acquired::Timeout) => {
+                self.stats.on_timeout();
+                self.sink.on_idle(qpc_now());
+            }
             Ok(Acquired::Frame(f)) => {
                 let acquired_at = qpc_now();
                 if f.accumulated_frames == 0 {
                     self.stats.on_mouse_only();
+                    self.sink.on_idle(acquired_at);
                 } else {
                     let accepted = self.limiter.accept(f.last_present_qpc);
                     self.stats.on_frame(&f, accepted, acquired_at);

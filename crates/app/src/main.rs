@@ -32,6 +32,8 @@ OPTIONS:
     --output <N>        Capture display #N from --list (default: primary)
     --fps <N>           Frame-rate cap, 1-240 (default: 60)
     --duration <SECS>   Stop after SECS seconds (default: until Ctrl+C)
+    --out <PATH>        Output file (default: %USERPROFILE%\\Videos\\khraycorder-<time>.mp4)
+    --quality <N>       Encoder quality 1-100 (default: 70)
     --dump-frame <PATH> Debug: convert one frame, write PATH.nv12 + PATH.png, exit
     -h, --help          Show this help
 
@@ -44,6 +46,9 @@ struct Args {
     fps: u32,
     duration: Option<Duration>,
     dump_frame: Option<PathBuf>,
+    out: Option<PathBuf>,
+    codec: encode::Codec,
+    quality: u32,
 }
 
 /// `Ok(None)` means help was printed.
@@ -54,6 +59,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
         fps: 60,
         duration: None,
         dump_frame: None,
+        out: None,
+        codec: encode::Codec::H264,
+        quality: 70,
     };
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -85,6 +93,17 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
                     bail!("--duration must be at least 1 second");
                 }
                 out.duration = Some(Duration::from_secs(secs));
+            }
+            "--out" => out.out = Some(PathBuf::from(value(&mut it, "--out")?)),
+            "--quality" => {
+                let v = value(&mut it, "--quality")?;
+                let q: u32 = v
+                    .parse()
+                    .with_context(|| format!("--quality expects 1-100, got `{v}`"))?;
+                if !(1..=100).contains(&q) {
+                    bail!("--quality must be between 1 and 100, got {q}");
+                }
+                out.quality = q;
             }
             "--dump-frame" => {
                 out.dump_frame = Some(PathBuf::from(value(&mut it, "--dump-frame")?));
@@ -244,19 +263,28 @@ fn real_main(args: Args) -> Result<()> {
         output: args.output,
         fps: args.fps,
     };
-    let dump_frame = args.dump_frame.clone();
+    let mode = match &args.dump_frame {
+        Some(path) => sink::Mode::Dump(path.clone()),
+        None => {
+            let path = match &args.out {
+                Some(p) => p.clone(),
+                None => default_output_path()?,
+            };
+            info!(path = %path.display(), "output file");
+            sink::Mode::Record(sink::RecordConfig {
+                path,
+                codec: args.codec,
+                quality: args.quality,
+                fps: args.fps,
+            })
+        }
+    };
     let capture_thread = {
         let stop = Arc::clone(&stop);
         thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let mut sink = sink::VideoSink::new(None, dump_frame);
-                let result = capture::run(&cfg, &stop, &mut sink);
-                info!(
-                    converted = sink.converted,
-                    convert_errors = sink.errors,
-                    "video processor summary"
-                );
+                let result = capture_thread_main(&cfg, mode, &stop);
                 // Signal through the flag, not is_finished(): this thread is
                 // still running when the main thread wakes.
                 stop.store(true, Ordering::SeqCst);
@@ -284,10 +312,38 @@ fn real_main(args: Args) -> Result<()> {
 
     let totals = capture_thread
         .join()
-        .map_err(|_| anyhow!("capture thread panicked"))?
-        .context("capture failed")?;
+        .map_err(|_| anyhow!("capture thread panicked"))??;
     log_summary(&totals);
     Ok(())
+}
+
+/// Body of the capture thread: MF runtime, sink, capture loop, finalise.
+fn capture_thread_main(cfg: &CaptureConfig, mode: sink::Mode, stop: &AtomicBool) -> Result<Report> {
+    let _mf = encode::MfRuntime::start().context("starting Media Foundation")?;
+    let freq = capture::sys::qpc_frequency()?;
+    let origin = capture::sys::qpc_now();
+    let mut sink = sink::VideoSink::new(mode, None, origin, freq);
+    let result = capture::run(cfg, stop, &mut sink);
+    // Finalise the file even if capture failed, so what was recorded is kept.
+    let finished = sink.finish();
+    info!(
+        converted = sink.converted,
+        errors = sink.errors,
+        "video pipeline summary"
+    );
+    let totals = result.context("capture failed")?;
+    finished?;
+    if let Some(e) = sink.failure.take() {
+        return Err(e);
+    }
+    Ok(totals)
+}
+
+fn default_output_path() -> Result<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE").context("USERPROFILE is not set")?;
+    let dir = PathBuf::from(profile).join("Videos");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir.join(format!("khraycorder-{}.mp4", encode::local_timestamp())))
 }
 
 fn main() -> ExitCode {
@@ -328,6 +384,9 @@ mod tests {
                 fps: 60,
                 duration: None,
                 dump_frame: None,
+                out: None,
+                codec: encode::Codec::H264,
+                quality: 70,
             }
         );
     }

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 capture.workspace = true
 convert.workspace = true
+encode.workspace = true
 png = "0.17"
 anyhow.workspace = true
 tracing.workspace = true

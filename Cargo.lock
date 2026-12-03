@@ -31,6 +31,7 @@ dependencies = [
  "capture",
  "convert",
  "ctrlc",
+ "encode",
  "png",
  "tracing",
  "tracing-appender",
@@ -139,6 +140,15 @@ dependencies = [
  "block2",
  "libc",
  "objc2",
+]
+
+[[package]]
+name = "encode"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
