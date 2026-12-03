@@ -1,0 +1,336 @@
+//! khraycorder — milestone 1: select the display's adapter, run Desktop
+//! Duplication, log frame timings once per second.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use capture::dxgi::Topology;
+use capture::topology::{attached_outputs, OutputSelector, Selection};
+use capture::{CaptureConfig, Report};
+use tracing::{error, info, warn};
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{fmt, EnvFilter};
+
+const USAGE: &str = "\
+khraycorder — low-overhead screen recorder (milestone 1: capture + timings)
+
+USAGE:
+    khraycorder [OPTIONS]
+
+OPTIONS:
+    --list              List adapters and displays, then exit
+    --output <N>        Capture display #N from --list (default: primary)
+    --fps <N>           Frame-rate cap, 1-240 (default: 60)
+    --duration <SECS>   Stop after SECS seconds (default: until Ctrl+C)
+    -h, --help          Show this help
+
+Logs: console and %APPDATA%\\khraycorder\\logs. Set RUST_LOG=debug for more.";
+
+#[derive(Debug, PartialEq)]
+struct Args {
+    list: bool,
+    output: OutputSelector,
+    fps: u32,
+    duration: Option<Duration>,
+}
+
+/// `Ok(None)` means help was printed.
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
+    let mut out = Args {
+        list: false,
+        output: OutputSelector::Primary,
+        fps: 60,
+        duration: None,
+    };
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--list" => out.list = true,
+            "--output" => {
+                let v = value(&mut it, "--output")?;
+                out.output =
+                    OutputSelector::Index(v.parse().with_context(|| {
+                        format!("--output expects a display number, got `{v}`")
+                    })?);
+            }
+            "--fps" => {
+                let v = value(&mut it, "--fps")?;
+                let fps: u32 = v
+                    .parse()
+                    .with_context(|| format!("--fps expects a number, got `{v}`"))?;
+                if !(1..=240).contains(&fps) {
+                    bail!("--fps must be between 1 and 240, got {fps}");
+                }
+                out.fps = fps;
+            }
+            "--duration" => {
+                let v = value(&mut it, "--duration")?;
+                let secs: u64 = v
+                    .parse()
+                    .with_context(|| format!("--duration expects whole seconds, got `{v}`"))?;
+                if secs == 0 {
+                    bail!("--duration must be at least 1 second");
+                }
+                out.duration = Some(Duration::from_secs(secs));
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(None);
+            }
+            other => bail!("unknown argument `{other}` (try --help)"),
+        }
+    }
+    Ok(Some(out))
+}
+
+fn value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
+    it.next().with_context(|| format!("{flag} needs a value"))
+}
+
+fn log_dir() -> Result<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").context("APPDATA is not set")?;
+    let dir = PathBuf::from(appdata).join("khraycorder").join("logs");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Console + daily log file. File writes happen on tracing-appender's own
+/// thread, never on the capture thread. Keep the guard alive until exit.
+fn init_logging() -> Option<WorkerGuard> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let console = fmt::layer().with_writer(std::io::stderr).with_ansi(false);
+
+    let file = log_dir().and_then(|dir| {
+        RollingFileAppender::builder()
+            .rotation(Rotation::DAILY)
+            .filename_prefix("khraycorder")
+            .filename_suffix("log")
+            .max_log_files(7)
+            .build(&dir)
+            .context("opening log file")
+    });
+    let (file_layer, guard, file_err) = match file {
+        Ok(appender) => {
+            let (writer, guard) = tracing_appender::non_blocking(appender);
+            (
+                Some(fmt::layer().with_writer(writer).with_ansi(false)),
+                Some(guard),
+                None,
+            )
+        }
+        Err(e) => (None, None, Some(e)),
+    };
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(console)
+        .with(file_layer)
+        .init();
+    if let Some(e) = file_err {
+        warn!(error = %format!("{e:#}"), "file logging disabled");
+    }
+    guard
+}
+
+fn print_topology(topo: &Topology) {
+    let adapters = topo.adapters();
+    let numbered: Vec<Selection> = attached_outputs(adapters).collect();
+    let chosen = topo.select(OutputSelector::Primary);
+
+    for (ai, a) in adapters.iter().enumerate() {
+        println!(
+            "Adapter {ai}: {}\n    vendor {} ({:#06x}), device {:#06x}, VRAM {} MiB, shared {} MiB{}",
+            a.name,
+            a.vendor_name(),
+            a.vendor_id,
+            a.device_id,
+            a.dedicated_video_memory >> 20,
+            a.shared_system_memory >> 20,
+            if a.software { ", software (never used)" } else { "" },
+        );
+        if a.outputs.is_empty() {
+            println!("    (no outputs)");
+        }
+        for (oi, o) in a.outputs.iter().enumerate() {
+            let here = Selection {
+                adapter: ai,
+                output: oi,
+            };
+            let label = numbered
+                .iter()
+                .position(|s| *s == here)
+                .map_or_else(|| " -".to_string(), |n| format!("#{n}"));
+            println!(
+                "    {label}  {}  {}x{} at ({}, {})  {:?}{}{}",
+                o.name,
+                o.rect.width(),
+                o.rect.height(),
+                o.rect.left,
+                o.rect.top,
+                o.rotation,
+                if o.is_primary() { "  [primary]" } else { "" },
+                if !o.attached { "  [detached]" } else { "" },
+            );
+        }
+    }
+    match chosen {
+        Ok(s) => println!(
+            "\nDefault capture: {} on {}. Use --output <#> to pick another display.",
+            adapters[s.adapter].outputs[s.output].name, adapters[s.adapter].name
+        ),
+        Err(e) => println!("\nDefault capture would fail: {e}"),
+    }
+}
+
+fn log_summary(r: &Report) {
+    info!(
+        seconds = %format!("{:.1}", r.seconds),
+        acquired = r.acquired,
+        accepted = r.accepted,
+        avg_fps = %format!("{:.1}", r.accepted_fps()),
+        rate_skipped = r.rate_skipped,
+        mouse_only = r.mouse_only,
+        timeouts = r.timeouts,
+        missed = r.missed,
+        protected = r.protected_masked,
+        interruptions = r.interruptions,
+        lat_avg_us = r.latency_us.map(|l| l.avg),
+        lat_max_us = r.latency_us.map(|l| l.max),
+        "capture summary"
+    );
+}
+
+fn real_main(args: Args) -> Result<()> {
+    info!(version = env!("CARGO_PKG_VERSION"), "khraycorder starting");
+    if let Err(e) = capture::sys::enable_per_monitor_dpi_awareness() {
+        warn!(error = %e, "could not set per-monitor DPI awareness; duplication may fall back to DuplicateOutput");
+    }
+
+    if args.list {
+        let topo = Topology::enumerate().context("enumerating adapters")?;
+        print_topology(&topo);
+        return Ok(());
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let main_thread = thread::current();
+    {
+        let stop = Arc::clone(&stop);
+        let main_thread = main_thread.clone();
+        ctrlc::set_handler(move || {
+            stop.store(true, Ordering::SeqCst);
+            main_thread.unpark();
+        })
+        .context("installing Ctrl+C handler")?;
+    }
+
+    let cfg = CaptureConfig {
+        output: args.output,
+        fps: args.fps,
+    };
+    let capture_thread = {
+        let stop = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("capture".into())
+            .spawn(move || {
+                let result = capture::run(&cfg, &stop);
+                main_thread.unpark();
+                result
+            })
+            .context("spawning capture thread")?
+    };
+
+    // The main thread sleeps until Ctrl+C, the duration elapses, or capture exits.
+    let deadline = args.duration.map(|d| Instant::now() + d);
+    while !stop.load(Ordering::SeqCst) && !capture_thread.is_finished() {
+        match deadline {
+            Some(d) => {
+                let now = Instant::now();
+                if now >= d {
+                    break;
+                }
+                thread::park_timeout(d - now);
+            }
+            None => thread::park(),
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+
+    let totals = capture_thread
+        .join()
+        .map_err(|_| anyhow!("capture thread panicked"))?
+        .context("capture failed")?;
+    log_summary(&totals);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(Some(a)) => a,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}\n\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _log_guard = init_logging();
+    match real_main(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &[&str]) -> Result<Option<Args>> {
+        parse_args(s.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn defaults() {
+        let a = parse(&[]).unwrap().unwrap();
+        assert_eq!(
+            a,
+            Args {
+                list: false,
+                output: OutputSelector::Primary,
+                fps: 60,
+                duration: None
+            }
+        );
+    }
+
+    #[test]
+    fn all_options() {
+        let a = parse(&["--output", "1", "--fps", "30", "--duration", "10", "--list"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.output, OutputSelector::Index(1));
+        assert_eq!(a.fps, 30);
+        assert_eq!(a.duration, Some(Duration::from_secs(10)));
+        assert!(a.list);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse(&["--fps", "0"]).is_err());
+        assert!(parse(&["--fps", "500"]).is_err());
+        assert!(parse(&["--fps"]).is_err());
+        assert!(parse(&["--output", "x"]).is_err());
+        assert!(parse(&["--duration", "0"]).is_err());
+        assert!(parse(&["--bogus"]).is_err());
+    }
+}

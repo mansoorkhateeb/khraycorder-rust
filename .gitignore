@@ -1,0 +1,12 @@
+/target/
+**/*.rs.bk
+
+# debug frame dumps and test recordings
+*.nv12
+*.mp4
+*.mkv
+
+# editor / OS
+.vscode/
+.idea/
+Thumbs.db

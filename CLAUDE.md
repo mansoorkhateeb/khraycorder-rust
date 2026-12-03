@@ -1,0 +1,142 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Project memory for Claude Code. Read this before every task.
+
+## Project
+
+**Low-overhead screen recorder for Windows, written in Rust.** It's like OBS, but lean. The single most important goal: recording must have essentially **zero noticeable impact** on whatever the user is doing (games, coding, browsing). Every design decision is judged against that.
+
+## Target hardware (design for this, test on this)
+
+| Part | Detail | Implication |
+|---|---|---|
+| Laptop | Acer Aspire E5-576G, Windows 10/11 x64 | |
+| CPU | Intel Core i7-7500U, Kaby Lake, 2C/4T | CPU time is scarce. Keep work off the CPU. |
+| iGPU | Intel HD Graphics 620 | Quick Sync: **H.264 + HEVC 8-bit encode only. No AV1.** |
+| dGPU | NVIDIA GeForce 940MX (Optimus) | **No NVENC. Never use it for encoding.** |
+| RAM | 16 GB dual-channel | Replay buffer in RAM is fine (encoded packets only). |
+
+The Intel iGPU drives the display (Optimus). **Capture and encode must run on the Intel adapter.** Always enumerate adapters explicitly and pick the one that owns the output. Never rely on the default adapter.
+
+## Non-negotiable architecture rules
+
+1. **Zero-copy.** Frames stay in GPU memory from capture until compressed. No CPU readback (`Map` on staging textures) in the hot path, except for explicit debug dumps behind the `--dump-frame <path>` flag (used for nothing else).
+2. **Capture:** DXGI Desktop Duplication for displays, Windows.Graphics.Capture for single windows.
+3. **Colour conversion and crop:** `ID3D11VideoProcessor` (fixed-function) for BGRA → NV12 and for region crop via the source rect. **No pixel shaders for conversion or scaling.** Default output = native resolution, no scaling.
+4. **Encode:** Intel Quick Sync via Media Foundation Sink Writer with `IMFDXGIDeviceManager` and `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS`. Fastest preset, quality-based rate control, low-latency, B-frames 0–1, GOP 2 s.
+5. **Skip unchanged frames** (variable frame rate) using Desktop Duplication's `AccumulatedFrames` / dirty rects, capped at the configured fps.
+6. **Audio:** WASAPI loopback + optional mic, AAC via Media Foundation, QPC timestamps for A/V sync.
+7. **Container:** fragmented MP4 (or MKV) so crashes don't corrupt files.
+8. **Replay buffer** stores **encoded packets**, never raw frames.
+9. **No live preview by default.** If one exists, it is off by default and fully idle when hidden. No GPU-rendered UI running while recording.
+10. **Recover, don't crash:** handle `DXGI_ERROR_ACCESS_LOST` (resolution change, UAC, fullscreen switch) by recreating the duplication without stopping the recording.
+
+If a task seems to require breaking one of these rules, **stop and explain the trade-off before doing it.**
+
+## Performance budget
+
+Measured at 1080p30 and 1080p60, idle vs recording:
+
+- Added CPU: **< 3%**
+- Added GPU 3D engine: **< 5%** (the work should show up under **Video Encode**, not 3D, in Task Manager)
+- Dropped frames: **0** under normal desktop use
+- Foreground game FPS loss (PresentMon): as close to 0 as possible
+
+Any change to the capture/convert/encode path must be re-benchmarked. Record the results in `README.md`.
+
+## Hot-path coding rules
+
+- No heap allocations per frame. Use texture pools and ring buffers allocated up front.
+- No blocking I/O on the capture/encode thread. File writes happen on their own thread.
+- Capture thread registered with MMCSS ("Capture" task). The UI thread sleeps when not in use.
+- No `println!` or per-frame `info!` logs. Use `trace!` or aggregated stats (once per second max).
+- Don't raise GPU scheduling priority in ways that steal from the foreground app.
+
+## Workspace layout
+
+The repo root (`khraycorder/`) is the Cargo workspace root. There is no extra `recorder/` subfolder.
+
+```
+khraycorder/
+├── Cargo.toml            # workspace
+├── rust-toolchain.toml   # stable, x86_64-pc-windows-msvc
+├── crates/
+│   ├── capture/          # adapter selection, Desktop Duplication, WGC, cursor
+│   ├── convert/          # D3D11 Video Processor: BGRA -> NV12, crop
+│   ├── encode/           # Media Foundation hardware MFT / Sink Writer, codec settings
+│   ├── audio/            # WASAPI loopback + mic, AAC
+│   ├── mux/              # container writing, replay buffer
+│   ├── config/           # TOML config in %APPDATA%\khraycorder
+│   └── app/              # binary: tray, hotkeys, settings window, orchestration
+└── README.md             # includes the benchmark results table
+```
+
+Toolchain: Rust stable on the MSVC target (`x86_64-pc-windows-msvc`), pinned in `rust-toolchain.toml`. The `windows` crate needs MSVC, so don't use the GNU toolchain.
+
+Inside `capture`: every DXGI/D3D11 `unsafe` call is in `dxgi.rs`, and QPC/MMCSS/DPI calls are in `sys.rs`. `topology`, `limiter`, `stats` and `backoff` are pure and unit-tested. `session.rs` is the loop. It holds each acquired frame until just before the next `AcquireNextFrame`, which is Microsoft's recommended pattern. In milestone 2, the video processor reads the frame's texture directly while it is held, so there is no extra GPU copy.
+
+## Rust conventions
+
+- Use the official `windows` crate (windows-rs) for all Win32/COM/WinRT APIs.
+- Keep `unsafe` inside small wrapper modules with a `// SAFETY:` comment on each block. The rest of the code uses safe wrappers.
+- Errors: `thiserror` in library crates, `anyhow` in `app`. Never `unwrap()` in the hot path. Prefer explicit recovery.
+- Logging: `tracing` + `tracing-subscriber`; log file in `%APPDATA%\khraycorder\logs`.
+- Format with `cargo fmt`; `cargo clippy -- -D warnings` must pass.
+- UI: native Win32 or similarly light. No Electron, no webview, no always-on GPU UI.
+
+## Commands
+
+```powershell
+cargo build --release          # release profile uses LTO, opt-level 3, codegen-units 1
+cargo run --release -p app     # run the recorder (binary: khraycorder.exe)
+cargo run --release -p app -- --list                  # adapters/displays and their #numbers
+cargo run --release -p app -- --fps 30 --duration 60  # capture with per-second timing logs
+cargo test --workspace
+cargo test -p capture                      # one crate
+cargo test -p capture <test_name>          # one test (substring match)
+cargo test -p capture <module::test_name> -- --exact --nocapture   # --exact needs the full path
+cargo run --release -p app -- --dump-frame out.nv12   # debug: dump one frame (only CPU readback allowed)
+cargo clippy --workspace -- -D warnings
+cargo fmt --all
+```
+
+Release profile in the workspace `Cargo.toml`:
+
+```toml
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+```
+
+## Milestones
+
+Work one milestone at a time. Each must build, run and be verified before moving on. Update the checkboxes as you go.
+
+- [ ] 1. Enumerate adapters/outputs; Desktop Duplication on the Intel adapter; log frame timings
+- [ ] 2. Video Processor BGRA → NV12 on GPU; verify with a single-frame debug dump (`--dump-frame <path>`)
+- [ ] 3. Hardware H.264 encode via MF Sink Writer to fragmented MP4 (video only); confirm "Video Encode" engine usage in Task Manager
+- [ ] 4. WASAPI loopback + mic audio with A/V sync
+- [ ] 5. Cursor, region crop, window capture (WGC), HEVC, pause/resume
+- [ ] 6. Global hotkeys, tray icon, settings window, TOML config
+- [ ] 7. Replay buffer (encoded packets in RAM, save on hotkey)
+- [ ] 8. Benchmarks vs the performance budget; record results in README
+
+## Known risks / gotchas
+
+- **Optimus:** Desktop Duplication fails with `DXGI_ERROR_UNSUPPORTED` if the device is on the wrong adapter. Always use the adapter that owns the output.
+- **Kaby Lake + Media Foundation:** the Intel hardware MFT may reject some attribute combinations. Query `ICodecAPI` support before setting properties and fall back gracefully. Log which encoder MFT was actually picked; **fail loudly if it falls back to a software encoder.**
+- **NV12 sizes:** width and height must be even. Align crop rects accordingly.
+- **Desktop Duplication** returns no frame when nothing changed. That's expected, not an error (it's how VFR works).
+- **Protected content** (DRM video, some UAC/secure-desktop moments) shows as black. Handle it without crashing.
+- **Laptop power:** test on AC power and on battery. Quick Sync clocks drop on battery.
+
+## Working style for Claude
+
+- Before writing code for a milestone, give a short plan and any risks.
+- Prefer small, reviewable changes. Explain any deviation from this file and why.
+- When unsure whether something costs performance, measure it. Don't guess.
+- Keep this file up to date when architecture decisions change.
