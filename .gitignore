@@ -10,3 +10,6 @@
 .vscode/
 .idea/
 Thumbs.db
+
+# shareable test builds
+/dist/
