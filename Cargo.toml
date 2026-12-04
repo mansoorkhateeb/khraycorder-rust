@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/capture", "crates/convert", "crates/encode", "crates/audio", "crates/app"]
+members = ["crates/capture", "crates/convert", "crates/encode", "crates/audio", "crates/config", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ capture = { path = "crates/capture" }
 convert = { path = "crates/convert" }
 encode = { path = "crates/encode" }
 audio = { path = "crates/audio" }
+config = { path = "crates/config" }
 windows = "0.58"
 thiserror = "2"
 anyhow = "1"
@@ -19,6 +20,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 ctrlc = "3.4"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 
 [profile.release]
 opt-level = 3

@@ -50,8 +50,11 @@ OPTIONS:
     --dump-frame <PATH> Debug: convert one frame, write PATH.nv12 + PATH.png, exit
     -h, --help          Show this help
 
-While recording, Ctrl+Alt+P pauses and resumes (paused time is left out
-of the file).
+While recording, the pause hotkey (default Ctrl+Alt+P) pauses and resumes;
+paused time is left out of the file.
+
+Defaults for fps, quality, codec, cursor, audio, output folder and hotkeys come
+from %APPDATA%\\khraycorder\\config.toml; options above override them.
 
 Logs: console and %APPDATA%\\khraycorder\\logs. Set RUST_LOG=debug for more.";
 
@@ -95,22 +98,25 @@ fn parse_region(v: &str) -> Result<convert::Region> {
 }
 
 /// `Ok(None)` means help was printed.
-fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
+fn parse_args<I: IntoIterator<Item = String>>(
+    args: I,
+    defaults: &config::Recording,
+) -> Result<Option<Args>> {
     let mut out = Args {
         list: false,
         list_windows: false,
         window: None,
         output: OutputSelector::Primary,
-        fps: 60,
+        fps: defaults.fps,
         duration: None,
         dump_frame: None,
         out: None,
-        codec: encode::Codec::H264,
-        quality: 70,
+        codec: codec(defaults.codec),
+        quality: defaults.quality,
         region: None,
-        cursor: true,
-        system_audio: true,
-        mic: false,
+        cursor: defaults.cursor,
+        system_audio: defaults.system_audio,
+        mic: defaults.mic,
     };
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -325,7 +331,7 @@ fn log_summary(r: &Report) {
     );
 }
 
-fn real_main(args: Args) -> Result<()> {
+fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
     info!(version = env!("CARGO_PKG_VERSION"), "khraycorder starting");
     if let Err(e) = capture::sys::enable_per_monitor_dpi_awareness() {
         warn!(error = %e, "could not set per-monitor DPI awareness; duplication may fall back to DuplicateOutput");
@@ -406,7 +412,7 @@ fn real_main(args: Args) -> Result<()> {
         None => {
             let path = match &args.out {
                 Some(p) => p.clone(),
-                None => default_output_path()?,
+                None => default_output_path(cfg.recording.output_dir.as_deref())?,
             };
             info!(path = %path.display(), "output file");
             sink::Mode::Record(sink::RecordConfig {
@@ -439,7 +445,12 @@ fn real_main(args: Args) -> Result<()> {
 
     // Dropped (unregistered, thread joined) when this function returns.
     let _hotkey = if args.dump_frame.is_none() {
-        Some(hotkey::HotkeyThread::spawn(Arc::clone(&pause)).context("spawning hotkey thread")?)
+        let mut warnings = Vec::new(); // already logged at load
+        let pause_key = cfg.hotkeys.parsed(&mut warnings).pause;
+        Some(
+            hotkey::HotkeyThread::spawn(Arc::clone(&pause), pause_key)
+                .context("spawning hotkey thread")?,
+        )
     } else {
         None
     };
@@ -506,15 +517,37 @@ fn capture_thread_main(
     Ok(totals)
 }
 
-fn default_output_path() -> Result<PathBuf> {
-    let profile = std::env::var_os("USERPROFILE").context("USERPROFILE is not set")?;
-    let dir = PathBuf::from(profile).join("Videos");
+/// `<dir>/khraycorder-<time>.mp4`; `dir` defaults to the user's Videos folder.
+fn default_output_path(dir: Option<&std::path::Path>) -> Result<PathBuf> {
+    let dir = match dir {
+        Some(d) => d.to_path_buf(),
+        None => {
+            let profile = std::env::var_os("USERPROFILE").context("USERPROFILE is not set")?;
+            PathBuf::from(profile).join("Videos")
+        }
+    };
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir.join(format!("khraycorder-{}.mp4", encode::local_timestamp())))
 }
 
+fn codec(c: config::Codec) -> encode::Codec {
+    match c {
+        config::Codec::H264 => encode::Codec::H264,
+        config::Codec::Hevc => encode::Codec::Hevc,
+    }
+}
+
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
+    // Settings first (they supply option defaults); warnings are logged once
+    // logging is up.
+    let (cfg, cfg_path, mut cfg_warnings) = match config::default_path() {
+        Ok(p) => {
+            let (c, w) = config::Config::load(&p);
+            (c, Some(p), w)
+        }
+        Err(e) => (config::Config::default(), None, vec![e.to_string()]),
+    };
+    let args = match parse_args(std::env::args().skip(1), &cfg.recording) {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
@@ -523,7 +556,13 @@ fn main() -> ExitCode {
         }
     };
     let _log_guard = init_logging();
-    match real_main(args) {
+    if let Some(p) = &cfg_path {
+        info!(path = %p.display(), "settings");
+    }
+    for w in cfg_warnings.drain(..) {
+        warn!("settings: {w}");
+    }
+    match real_main(args, &cfg) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             error!("{e:#}");
@@ -537,7 +576,10 @@ mod tests {
     use super::*;
 
     fn parse(s: &[&str]) -> Result<Option<Args>> {
-        parse_args(s.iter().map(|a| a.to_string()))
+        parse_args(
+            s.iter().map(|a| a.to_string()),
+            &config::Recording::default(),
+        )
     }
 
     #[test]

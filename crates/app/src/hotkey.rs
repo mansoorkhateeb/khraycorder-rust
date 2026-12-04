@@ -1,5 +1,6 @@
-//! Global pause/resume hotkey (Ctrl+Alt+P). A thread registers it and sleeps
-//! in `GetMessageW`: no CPU while waiting. Milestone 6 makes it configurable.
+//! Global pause/resume hotkey for command-line recordings (from the config,
+//! default Ctrl+Alt+P). A thread registers it and sleeps in `GetMessageW`:
+//! no CPU while waiting.
 
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_HOTKEY, WM_QUIT,
@@ -17,9 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::pause::PauseClock;
 
-pub const PAUSE_KEY_NAME: &str = "Ctrl+Alt+P";
 const PAUSE_ID: i32 = 1;
-const VK_P: u32 = b'P' as u32;
 
 pub struct HotkeyThread {
     thread: Option<JoinHandle<()>>,
@@ -29,11 +28,11 @@ pub struct HotkeyThread {
 impl HotkeyThread {
     /// Starts the thread. Failing to register the key (another app owns it)
     /// is logged, not fatal: recording works without pause.
-    pub fn spawn(pause: Arc<PauseClock>) -> std::io::Result<Self> {
+    pub fn spawn(pause: Arc<PauseClock>, key: config::Hotkey) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("hotkey".into())
-            .spawn(move || run(&pause, &tx))?;
+            .spawn(move || run(&pause, key, &tx))?;
         let thread_id = rx.recv().unwrap_or(0);
         Ok(Self {
             thread: Some(thread),
@@ -55,7 +54,7 @@ impl Drop for HotkeyThread {
     }
 }
 
-fn run(pause: &PauseClock, ready: &mpsc::Sender<u32>) {
+fn run(pause: &PauseClock, key: config::Hotkey, ready: &mpsc::Sender<u32>) {
     let mut msg = MSG::default();
     // SAFETY: out-pointer valid for the call. Forces this thread's message
     // queue to exist before its id is published, so WM_QUIT can't be lost.
@@ -68,15 +67,15 @@ fn run(pause: &PauseClock, ready: &mpsc::Sender<u32>) {
         RegisterHotKey(
             HWND::default(),
             PAUSE_ID,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            VK_P,
+            HOT_KEY_MODIFIERS(key.modifiers) | MOD_NOREPEAT,
+            key.vk,
         )
     };
     let _ = ready.send(thread_id);
     match &registered {
-        Ok(()) => info!(key = PAUSE_KEY_NAME, "pause/resume hotkey ready"),
+        Ok(()) => info!(key = %key, "pause/resume hotkey ready"),
         Err(e) => {
-            warn!(key = PAUSE_KEY_NAME, error = %e, "pause hotkey unavailable (in use by another app?)")
+            warn!(key = %key, error = %e, "pause hotkey unavailable (in use by another app?)")
         }
     }
 
