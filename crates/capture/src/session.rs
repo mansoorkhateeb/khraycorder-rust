@@ -64,6 +64,13 @@ pub trait FrameSink {
     /// Rare; may allocate.
     fn on_cursor_shape(&mut self, _image: &CursorImage) {}
 
+    /// Polled once per loop iteration. While `true` the loop releases its
+    /// frame and stops acquiring; the first frame after it turns `false`
+    /// shows the screen as it is then, stamped no earlier than the resume.
+    fn paused(&self) -> bool {
+        false
+    }
+
     /// Polled once per loop iteration; `true` ends capture cleanly.
     fn finished(&self) -> bool {
         false
@@ -109,6 +116,7 @@ pub fn run<S: FrameSink>(
         shape_raw: Vec::new(),
         shape: CursorImage::default(),
         pending: None,
+        paused: false,
         sink,
     };
     info!(fps_cap = cfg.fps, "capture running");
@@ -241,6 +249,8 @@ struct Session<'a, S: FrameSink> {
     /// accepted by its due time it is sent then, so the last change before
     /// the screen goes quiet is never lost.
     pending: Option<FrameInfo>,
+    /// The sink was paused at the last tick (frame released, not acquiring).
+    paused: bool,
     sink: &'a mut S,
 }
 
@@ -259,6 +269,27 @@ impl<S: FrameSink> Session<'_, S> {
         let Some(dup) = self.pipeline.as_mut().and_then(|p| p.dup.as_mut()) else {
             return Ok(());
         };
+
+        // Paused: hold nothing and stop acquiring. Desktop Duplication keeps
+        // accumulating changes, so the first acquire after resume returns
+        // the current screen (or times out if nothing changed, in which case
+        // the last recorded frame is still right).
+        if self.sink.paused() {
+            if !self.paused {
+                self.paused = true;
+                self.pending = None;
+                if let Err(e) = dup.release() {
+                    self.interrupt(&e);
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(STOP_POLL_MS));
+            return Ok(());
+        }
+        let just_resumed = std::mem::take(&mut self.paused);
+        if just_resumed {
+            self.limiter.reset();
+        }
 
         // A skipped frame is still held: wait for its slot (at most one frame
         // interval; new presents accumulate meanwhile), then send it before
@@ -327,10 +358,20 @@ impl<S: FrameSink> Session<'_, S> {
                 } else {
                     true
                 };
+                if just_resumed {
+                    // Content accumulated during the pause is shown from the
+                    // moment of resume, not from when it was presented.
+                    f.time_qpc = f.time_qpc.max(acquired_at);
+                }
                 if is_frame {
                     let accepted = self.limiter.accept(f.time_qpc);
                     if f.accumulated_frames != 0 {
-                        self.stats.on_frame(&f, accepted, acquired_at);
+                        let mut sf = f;
+                        if just_resumed {
+                            // Presented during the pause: not a capture latency.
+                            sf.last_present_qpc = 0;
+                        }
+                        self.stats.on_frame(&sf, accepted, acquired_at);
                     } else {
                         self.stats.on_pointer_frame(accepted);
                     }

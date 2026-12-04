@@ -18,7 +18,6 @@ impl PauseClock {
     }
 
     /// Returns the new state (true = paused).
-    #[allow(dead_code)] // wired to the pause hotkey in milestone 5/6
     pub fn toggle(&self, now_qpc: i64) -> bool {
         if self.is_paused() {
             let since = self.since.load(Ordering::Acquire);

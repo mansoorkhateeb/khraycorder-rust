@@ -283,6 +283,10 @@ impl FrameSink for VideoSink {
         }
     }
 
+    fn paused(&self) -> bool {
+        matches!(self.mode, Mode::Record(_)) && self.pause.is_paused()
+    }
+
     fn finished(&self) -> bool {
         self.done
     }

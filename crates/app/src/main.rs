@@ -2,6 +2,7 @@
 
 mod audio_thread;
 mod debug_dump;
+mod hotkey;
 mod pause;
 mod sink;
 
@@ -44,6 +45,9 @@ OPTIONS:
     --mic               Also record the default microphone (separate track)
     --dump-frame <PATH> Debug: convert one frame, write PATH.nv12 + PATH.png, exit
     -h, --help          Show this help
+
+While recording, Ctrl+Alt+P pauses and resumes (paused time is left out
+of the file).
 
 Logs: console and %APPDATA%\\khraycorder\\logs. Set RUST_LOG=debug for more.";
 
@@ -372,6 +376,13 @@ fn real_main(args: Args) -> Result<()> {
                 result
             })
             .context("spawning capture thread")?
+    };
+
+    // Dropped (unregistered, thread joined) when this function returns.
+    let _hotkey = if args.dump_frame.is_none() {
+        Some(hotkey::HotkeyThread::spawn(Arc::clone(&pause)).context("spawning hotkey thread")?)
+    } else {
+        None
     };
 
     // The main thread sleeps until Ctrl+C, the duration elapses, or capture exits.
