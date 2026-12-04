@@ -58,9 +58,72 @@ pub fn hns_to_timescale(hns: i64, timescale: u32) -> i64 {
     ((t + 5_000_000) / 10_000_000) as i64
 }
 
+/// Decides when to force a keyframe so they come every `interval` of media
+/// time, not every N frames: under VFR a quiet desktop sends few frames, so a
+/// frame-counted GOP alone would leave 10+ s between keyframes.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyframeClock {
+    interval: i64,
+    last_key: Option<i64>,
+}
+
+impl KeyframeClock {
+    pub fn new(interval_hns: i64) -> Self {
+        Self {
+            interval: interval_hns.max(1),
+            last_key: None,
+        }
+    }
+
+    /// Call for each frame about to enter the encoder. `true`: force this
+    /// one to be a keyframe. The first frame is a keyframe anyway.
+    #[inline]
+    pub fn on_input(&mut self, hns: i64) -> bool {
+        match self.last_key {
+            None => {
+                self.last_key = Some(hns);
+                false
+            }
+            Some(last) if hns - last >= self.interval => {
+                self.last_key = Some(hns);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// Call for each keyframe the encoder emits (forced or from its own
+    /// GOP), so a natural keyframe resets the clock.
+    #[inline]
+    pub fn on_output_key(&mut self, hns: i64) {
+        self.last_key = Some(self.last_key.map_or(hns, |l| l.max(hns)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyframe_clock_forces_by_time() {
+        let mut k = KeyframeClock::new(20_000_000);
+        assert!(!k.on_input(0)); // first frame: IDR anyway
+        assert!(!k.on_input(10_000_000));
+        assert!(k.on_input(25_000_000)); // sparse VFR frame after 2.5 s
+        assert!(!k.on_input(30_000_000));
+        assert!(k.on_input(45_000_000));
+    }
+
+    #[test]
+    fn keyframe_clock_natural_key_resets() {
+        let mut k = KeyframeClock::new(20_000_000);
+        assert!(!k.on_input(0));
+        k.on_output_key(15_000_000);
+        assert!(!k.on_input(30_000_000));
+        assert!(k.on_input(35_000_000));
+        k.on_output_key(1); // an older output never moves the clock back
+        assert!(!k.on_input(40_000_000));
+    }
 
     const FREQ: i64 = 10_000_000;
 

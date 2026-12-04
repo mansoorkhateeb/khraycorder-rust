@@ -136,7 +136,7 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - **Task Manager naming on HD 620 (measured):** Quick Sync encode shows up under the **"Video Decode"** engine, not "Video Encode". On Gen9 the same fixed-function media engine (VDBOX) does both. The encoder also uses a little of the **3D** engine (~0.8% at 1366x768, probably motion search on the shader units). Judge the budget by the 3D engine staying under 5%.
 - **MF sample pool buffers** start with a current length of 0. `WriteSample` then fails with E_INVALIDARG, so set the length to the buffer's maximum before submitting.
 - **Sink Writer fMP4 + VFR is broken (measured):** Windows' fragmented-MP4 sink writes no per-fragment start time and gives the last sample of each fragment a 1/fps duration, so with uneven frame times the video track shrinks (8 s recording → 6.5 s video). That's why we mux ourselves with `tfdt` per fragment.
-- **Keyframes with VFR:** GOP is counted in frames, so a quiet desktop gets a keyframe only every 10+ s. TODO (next): force a keyframe every 2 s of real time via `CODECAPI_AVEncVideoForceKeyFrame` in `encoder_loop`. Milestone 7 needs it.
+- **Keyframes with VFR:** GOP is counted in frames, so a quiet desktop got a keyframe only every 10+ s. `encoder_loop` now forces one every `gop_seconds` of media time (`KeyframeClock` + `CODECAPI_AVEncVideoForceKeyFrame`). Measured: 12 s of desktop at 60 fps cap went from 1 to 6 keyframes. Milestone 7 cuts at these.
 - **AAC MFT** rejects input samples without a timestamp (`MF_E_NO_SAMPLE_TIMESTAMP`).
 - **Encoder MFT name:** the Intel MFT publishes no friendly name, only its hardware URL and `VEN_8086`. That's enough to log and verify.
 

@@ -129,6 +129,7 @@ pub(crate) struct HwVideoEncoder {
     activate: IMFActivate,
     provides_samples: bool,
     out_size: u32,
+    codec_api: Option<ICodecAPI>,
     pub info: EncoderInfo,
 }
 
@@ -224,10 +225,22 @@ impl HwVideoEncoder {
                 .ctx("encoder SetInputType (NV12)")?;
         }
 
-        match transform.cast::<ICodecAPI>() {
-            Ok(api) => configure_codec(&api, s, &mut info),
-            Err(e) => warn!(error = %e, "encoder exposes no ICodecAPI; using its defaults"),
-        }
+        let codec_api = match transform.cast::<ICodecAPI>() {
+            Ok(api) => {
+                configure_codec(&api, s, &mut info);
+                // SAFETY: valid ICodecAPI; constant key.
+                if unsafe { api.IsSupported(&CODECAPI_AVEncVideoForceKeyFrame) }.is_ok() {
+                    info.applied.push("timed keyframes");
+                } else {
+                    info.rejected.push("timed keyframes");
+                }
+                Some(api)
+            }
+            Err(e) => {
+                warn!(error = %e, "encoder exposes no ICodecAPI; using its defaults");
+                None
+            }
+        };
 
         // SAFETY: valid transform; output stream 0 exists.
         let stream = unsafe { transform.GetOutputStreamInfo(0) }.ctx("GetOutputStreamInfo")?;
@@ -249,6 +262,7 @@ impl HwVideoEncoder {
                 activate,
                 provides_samples,
                 out_size: stream.cbSize.max(1 << 20),
+                codec_api,
                 info,
             },
             EventSource(events),
@@ -259,6 +273,15 @@ impl HwVideoEncoder {
     pub fn input(&self, sample: &IMFSample) -> Result<(), EncodeError> {
         // SAFETY: valid transform and sample (the MFT AddRefs it).
         unsafe { self.transform.ProcessInput(0, sample, 0) }.ctx("encoder ProcessInput")
+    }
+
+    /// Makes the next input frame a keyframe. `false` if the MFT refused.
+    pub fn force_keyframe(&self) -> bool {
+        let Some(api) = &self.codec_api else {
+            return false;
+        };
+        // SAFETY: valid ICodecAPI; the VARIANT lives for the call.
+        unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)) }.is_ok()
     }
 
     /// Call once per HaveOutput event. `None` when the encoder renegotiated

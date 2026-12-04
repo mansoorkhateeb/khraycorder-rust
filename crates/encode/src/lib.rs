@@ -42,6 +42,7 @@ use mft::{AacEncoder, EncoderEvent, HwVideoEncoder};
 use mp4::{Mp4Writer, MuxStats, TrackKind, TrackSpec};
 pub use settings::{Codec, VideoSettings};
 use timing::hns_to_timescale;
+use timing::KeyframeClock;
 pub use timing::Timeline;
 
 /// MP4 timescale of the video track.
@@ -155,6 +156,7 @@ pub struct EncoderStats {
     pub frames_in: u64,
     pub packets_out: u64,
     pub keyframes: u64,
+    pub forced_keyframes: u64,
     pub errors: u64,
 }
 
@@ -365,10 +367,13 @@ impl EncoderSession {
             .map_err(|e| EncodeError::Thread("mft-events", e.to_string()))?;
 
         let codec = settings.codec;
+        let key_interval = i64::from(settings.gop_seconds.max(1)) * 10_000_000;
         let enc_writer = writer_tx.clone();
         let enc_thread = std::thread::Builder::new()
             .name("encoder".into())
-            .spawn(move || encoder_loop(encoder, codec, enc_rx, enc_writer, recycle_rx))
+            .spawn(move || {
+                encoder_loop(encoder, codec, key_interval, enc_rx, enc_writer, recycle_rx)
+            })
             .map_err(|e| EncodeError::Thread("encoder", e.to_string()))?;
 
         let ports = aac
@@ -501,6 +506,7 @@ impl EncoderSession {
             frames_encoded = enc_stats.frames_in,
             video_packets = enc_stats.packets_out,
             keyframes = enc_stats.keyframes,
+            forced_keyframes = enc_stats.forced_keyframes,
             encoder_errors = enc_stats.errors,
             fragments = mux.fragments,
             samples = mux.samples,
@@ -562,12 +568,14 @@ fn note_error(stats: &mut EncoderStats, e: &dyn std::fmt::Display) {
 fn encoder_loop(
     encoder: HwVideoEncoder,
     codec: Codec,
+    key_interval_hns: i64,
     rx: Receiver<EncMsg>,
     writer: Sender<WriterMsg>,
     recycle: Receiver<Vec<u8>>,
 ) -> EncoderStats {
     com_init_mta();
     let mut stats = EncoderStats::default();
+    let mut keys = KeyframeClock::new(key_interval_hns);
     let mut queue: VecDeque<Sendable<IMFSample>> = VecDeque::with_capacity(POOL_MAX as usize);
     let mut credits = 0u32;
     let mut params = ParamSets::default();
@@ -612,6 +620,9 @@ fn encoder_loop(
                                 }
                             }
                             if !data.is_empty() {
+                                if key {
+                                    keys.on_output_key(time);
+                                }
                                 stats.packets_out += 1;
                                 stats.keyframes += u64::from(key);
                                 let _ = writer.send(WriterMsg::Packet {
@@ -636,6 +647,11 @@ fn encoder_loop(
         while credits > 0 {
             let Some(s) = queue.pop_front() else { break };
             credits -= 1;
+            // SAFETY: valid sample, stamped by `submit`.
+            let time = unsafe { s.0.GetSampleTime() }.unwrap_or(0);
+            if keys.on_input(time) && encoder.force_keyframe() {
+                stats.forced_keyframes += 1;
+            }
             match encoder.input(&s.0) {
                 Ok(()) => stats.frames_in += 1,
                 Err(e) => note_error(&mut stats, &e),
