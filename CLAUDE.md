@@ -90,7 +90,7 @@ Inside `capture`: every DXGI/D3D11 `unsafe` call is in `dxgi.rs`, and QPC/MMCSS/
 
 ```powershell
 cargo build --release          # release profile uses LTO, opt-level 3, codegen-units 1
-cargo run --release -p app     # tray mode: no args (binary: khraycorder.exe); settings in %APPDATA%khraycordernfig.toml
+cargo run --release -p app     # tray mode: no args (binary: khraycorder.exe); settings in %APPDATA%\khraycorder\config.toml
 cargo run --release -p app -- --record --duration 10  # record from the command line (any option implies --record)
 cargo run --release -p app -- --list                  # adapters/displays and their #numbers
 cargo run --release -p app -- --fps 30 --duration 60  # capture with per-second timing logs
