@@ -48,6 +48,8 @@ const ID_HK_START: i32 = 109;
 const ID_HK_PAUSE: i32 = 110;
 const ID_HK_REPLAY: i32 = 111;
 const ID_STATUS: i32 = 112;
+const ID_REPLAY_SECONDS: i32 = 113;
+const ID_REPLAY_AUTOSTART: i32 = 114;
 
 // Control styles and messages (plain values; stable since Windows 95).
 const WS_CHILD: u32 = 0x4000_0000;
@@ -142,6 +144,8 @@ struct Form {
     cursor: bool,
     system_audio: bool,
     mic: bool,
+    replay_seconds: String,
+    replay_autostart: bool,
     /// Start/stop, pause, save replay: hotkey control values.
     keys: [u16; 3],
 }
@@ -169,6 +173,16 @@ fn apply_form(base: &Config, form: &Form) -> Result<Config, String> {
     r.cursor = form.cursor;
     r.system_audio = form.system_audio;
     r.mic = form.mic;
+    c.replay.seconds = match form.replay_seconds.trim().parse::<u32>() {
+        Ok(v) if (5..=config::MAX_REPLAY_SECONDS).contains(&v) => v,
+        _ => {
+            return Err(format!(
+                "Replay length must be 5-{} seconds.",
+                config::MAX_REPLAY_SECONDS
+            ))
+        }
+    };
+    c.replay.enabled = form.replay_autostart;
 
     let names = ["Start / stop", "Pause / resume", "Save replay"];
     let mut keys = Vec::with_capacity(3);
@@ -290,7 +304,7 @@ fn create(cfg: &Config, path: Option<PathBuf>) -> windows::core::Result<()> {
         // Size and controls in DPI-scaled units.
         let dpi = GetDpiForWindow(hwnd).max(96);
         let s = |v: i32| v * dpi as i32 / 96;
-        let (cw, ch) = (s(470), s(470));
+        let (cw, ch) = (s(470), s(536));
         let mut r = RECT {
             left: 0,
             top: 0,
@@ -476,6 +490,43 @@ fn create(cfg: &Config, path: Option<PathBuf>) -> windows::core::Result<()> {
             22,
         );
 
+        y += 36;
+        label(&mut add, "Replay length", y);
+        add(
+            w!("EDIT"),
+            &cfg.replay.seconds.to_string(),
+            WS_TABSTOP | ES_NUMBER,
+            WS_EX_CLIENTEDGE,
+            ID_REPLAY_SECONDS,
+            170,
+            y,
+            60,
+            24,
+        );
+        add(
+            w!("STATIC"),
+            "seconds saved by the replay hotkey",
+            0,
+            0,
+            0,
+            238,
+            y + 4,
+            230,
+            20,
+        );
+        y += 30;
+        add(
+            w!("BUTTON"),
+            "Start the replay buffer with the tray",
+            WS_TABSTOP | BS_AUTOCHECKBOX,
+            0,
+            ID_REPLAY_AUTOSTART,
+            170,
+            y,
+            290,
+            22,
+        );
+
         y += 38;
         add(
             w!("STATIC"),
@@ -529,7 +580,7 @@ fn create(cfg: &Config, path: Option<PathBuf>) -> windows::core::Result<()> {
             0,
             IDOK,
             270,
-            430,
+            496,
             90,
             28,
         );
@@ -540,7 +591,7 @@ fn create(cfg: &Config, path: Option<PathBuf>) -> windows::core::Result<()> {
             0,
             IDCANCEL,
             366,
-            430,
+            496,
             90,
             28,
         );
@@ -562,6 +613,7 @@ fn create(cfg: &Config, path: Option<PathBuf>) -> windows::core::Result<()> {
             (ID_CURSOR, r.cursor),
             (ID_SYSAUDIO, r.system_audio),
             (ID_MIC, r.mic),
+            (ID_REPLAY_AUTOSTART, cfg.replay.enabled),
         ] {
             if let Ok(c) = GetDlgItem(hwnd, id) {
                 SendMessageW(c, BM_SETCHECK, WPARAM(usize::from(on)), LPARAM(0));
@@ -666,6 +718,8 @@ fn read_form(hwnd: HWND) -> Form {
         cursor: send(hwnd, ID_CURSOR, BM_GETCHECK) == 1,
         system_audio: send(hwnd, ID_SYSAUDIO, BM_GETCHECK) == 1,
         mic: send(hwnd, ID_MIC, BM_GETCHECK) == 1,
+        replay_seconds: text_of(hwnd, ID_REPLAY_SECONDS),
+        replay_autostart: send(hwnd, ID_REPLAY_AUTOSTART, BM_GETCHECK) == 1,
         keys: [
             send(hwnd, ID_HK_START, HKM_GETHOTKEY) as u16,
             send(hwnd, ID_HK_PAUSE, HKM_GETHOTKEY) as u16,
@@ -829,6 +883,8 @@ mod tests {
             cursor: false,
             system_audio: true,
             mic: true,
+            replay_seconds: "45".into(),
+            replay_autostart: true,
             keys: [w("Ctrl+Alt+R"), w("Ctrl+Alt+P"), w("Ctrl+Alt+S")],
         }
     }
@@ -841,6 +897,8 @@ mod tests {
         assert_eq!(c.recording.codec, Codec::Hevc);
         assert!(!c.recording.cursor && c.recording.mic);
         assert_eq!(c.hotkeys.pause, "Ctrl+Alt+P");
+        assert_eq!(c.replay.seconds, 45);
+        assert!(c.replay.enabled);
         let mut empty = form();
         empty.folder = "   ".into();
         assert_eq!(
@@ -861,6 +919,9 @@ mod tests {
         let mut f = form();
         f.quality = "".into();
         assert!(apply_form(&base, &f).unwrap_err().contains("Quality"));
+        let mut f = form();
+        f.replay_seconds = "3".into();
+        assert!(apply_form(&base, &f).unwrap_err().contains("Replay length"));
         let mut f = form();
         f.keys[1] = 0;
         assert!(apply_form(&base, &f).unwrap_err().starts_with("Pause"));

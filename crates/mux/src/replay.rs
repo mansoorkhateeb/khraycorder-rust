@@ -476,7 +476,10 @@ mod order_tests {
             .min();
         // Audio packets are 20 ms apart: the first one is within 20 ms of the start.
         let gap = first_audio.unwrap() - clip.start_hns;
-        assert!((0..20 * MS).contains(&gap), "audio starts {gap} hns after the clip");
+        assert!(
+            (0..20 * MS).contains(&gap),
+            "audio starts {gap} hns after the clip"
+        );
         assert!(clip.packets.iter().all(|p| p.time_hns >= clip.start_hns));
     }
 }
