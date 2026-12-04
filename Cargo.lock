@@ -167,6 +167,7 @@ dependencies = [
 name = "encode"
 version = "0.1.0"
 dependencies = [
+ "mux",
  "thiserror",
  "tracing",
  "windows",
@@ -266,6 +267,10 @@ dependencies = [
  "adler2",
  "simd-adler32",
 ]
+
+[[package]]
+name = "mux"
+version = "0.1.0"
 
 [[package]]
 name = "nix"

@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+mux.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

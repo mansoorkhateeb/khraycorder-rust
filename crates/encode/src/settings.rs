@@ -1,20 +1,6 @@
 //! Encoder settings and their derived values. Pure, unit-tested.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Codec {
-    H264,
-    /// HEVC Main (8-bit 4:2:0): the most Kaby Lake Quick Sync can encode.
-    Hevc,
-}
-
-impl Codec {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::H264 => "H.264",
-            Self::Hevc => "HEVC",
-        }
-    }
-}
+pub use mux::Codec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoSettings {

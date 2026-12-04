@@ -658,7 +658,7 @@ impl AacEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mp4::{Mp4Writer, TrackKind, TrackSpec};
+    use mux::mp4::{Mp4Writer, TrackKind, TrackSpec};
     use windows::core::HSTRING;
 
     /// Encodes a click at exactly 0.5 s, muxes it, decodes it with Media

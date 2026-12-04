@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/capture", "crates/convert", "crates/encode", "crates/audio", "crates/config", "crates/app"]
+members = ["crates/capture", "crates/convert", "crates/encode", "crates/audio", "crates/config", "crates/mux", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ convert = { path = "crates/convert" }
 encode = { path = "crates/encode" }
 audio = { path = "crates/audio" }
 config = { path = "crates/config" }
+mux = { path = "crates/mux" }
 windows = "0.58"
 thiserror = "2"
 anyhow = "1"

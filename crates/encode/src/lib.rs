@@ -16,7 +16,7 @@
 
 pub mod bitstream;
 mod mft;
-pub mod mp4;
+pub use mux::mp4;
 pub mod settings;
 pub mod timing;
 
@@ -39,7 +39,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use bitstream::ParamSets;
 use mft::{AacEncoder, EncoderEvent, HwVideoEncoder};
-use mp4::{Mp4Writer, MuxStats, TrackKind, TrackSpec};
+use mux::mp4::{Mp4Writer, MuxStats, TrackKind, TrackSpec};
 pub use settings::{Codec, VideoSettings};
 use timing::hns_to_timescale;
 use timing::KeyframeClock;

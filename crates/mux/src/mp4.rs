@@ -9,7 +9,7 @@
 
 use std::io::{self, Seek, SeekFrom, Write};
 
-use crate::settings::Codec;
+use crate::Codec;
 
 /// How much media a fragment holds before it is written.
 pub const FRAGMENT_SECONDS: i64 = 1;
