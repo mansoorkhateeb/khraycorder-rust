@@ -20,6 +20,15 @@ pub enum CaptureError {
         source: windows::core::Error,
     },
 
+    #[error("no window matches \"{0}\" (run with --list-windows)")]
+    WindowNotFound(String),
+
+    #[error("\"{query}\" matches several windows: \"{titles}\". Use more of the title or #N from --list-windows")]
+    AmbiguousWindow { query: String, titles: String },
+
+    #[error("window capture (Windows.Graphics.Capture) is not available: {0}")]
+    WindowCaptureUnsupported(&'static str),
+
     #[error("{0}")]
     Unexpected(&'static str),
 

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use capture::dxgi::Topology;
 use capture::topology::{attached_outputs, OutputSelector, Selection};
-use capture::{CaptureConfig, Report};
+use capture::{CaptureConfig, Report, WindowCaptureConfig};
 use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -33,6 +33,10 @@ USAGE:
 OPTIONS:
     --list              List adapters and displays, then exit
     --output <N>        Capture display #N from --list (default: primary)
+    --list-windows      List windows that can be recorded, then exit
+    --window <W>        Record one window instead of a display. W is part of its
+                        title, #N or a handle (0x...) from --list-windows.
+                        Recording stops when the window closes
     --fps <N>           Frame-rate cap, 1-240 (default: 60)
     --duration <SECS>   Stop after SECS seconds (default: until Ctrl+C)
     --out <PATH>        Output file (default: %USERPROFILE%\\Videos\\khraycorder-<time>.mp4)
@@ -54,6 +58,8 @@ Logs: console and %APPDATA%\\khraycorder\\logs. Set RUST_LOG=debug for more.";
 #[derive(Debug, PartialEq)]
 struct Args {
     list: bool,
+    list_windows: bool,
+    window: Option<String>,
     output: OutputSelector,
     fps: u32,
     duration: Option<Duration>,
@@ -92,6 +98,8 @@ fn parse_region(v: &str) -> Result<convert::Region> {
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
     let mut out = Args {
         list: false,
+        list_windows: false,
+        window: None,
         output: OutputSelector::Primary,
         fps: 60,
         duration: None,
@@ -108,6 +116,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--list" => out.list = true,
+            "--list-windows" => out.list_windows = true,
+            "--window" => out.window = Some(value(&mut it, "--window")?),
             "--output" => {
                 let v = value(&mut it, "--output")?;
                 out.output =
@@ -167,6 +177,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
             }
             other => bail!("unknown argument `{other}` (try --help)"),
         }
+    }
+    if out.window.is_some() && out.region.is_some() {
+        bail!("--region can't be combined with --window");
     }
     Ok(Some(out))
 }
@@ -270,6 +283,27 @@ fn print_topology(topo: &Topology) {
     }
 }
 
+fn print_windows(list: &[capture::window::WindowInfo]) {
+    if list.is_empty() {
+        println!("No recordable windows found.");
+        return;
+    }
+    for (i, w) in list.iter().enumerate() {
+        println!(
+            "#{i:<3} {:#010x}  {:>5}x{:<5} {}{}",
+            w.handle,
+            w.width,
+            w.height,
+            w.title,
+            if w.minimized { "  [minimised]" } else { "" },
+        );
+    }
+    println!(
+        "
+Record one with --window \"<part of the title>\" (or its #N / 0x handle)."
+    );
+}
+
 fn log_summary(r: &Report) {
     info!(
         seconds = %format!("{:.1}", r.seconds),
@@ -302,6 +336,24 @@ fn real_main(args: Args) -> Result<()> {
         print_topology(&topo);
         return Ok(());
     }
+    if args.list_windows {
+        print_windows(&capture::wgc::list_windows());
+        return Ok(());
+    }
+
+    // Resolve the window now, so a bad name fails before anything starts.
+    let window = match &args.window {
+        Some(q) => {
+            let list = capture::wgc::list_windows();
+            let w = capture::window::find_window(&list, q)?;
+            info!(title = %w.title, handle = %format_args!("{:#x}", w.handle), width = w.width, height = w.height, "recording window");
+            if w.minimized {
+                warn!("the window is minimised: recording starts when it is restored");
+            }
+            Some(w.handle)
+        }
+        None => None,
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     let main_thread = thread::current();
@@ -315,10 +367,17 @@ fn real_main(args: Args) -> Result<()> {
         .context("installing Ctrl+C handler")?;
     }
 
-    let cfg = CaptureConfig {
-        output: args.output,
-        fps: args.fps,
-        cursor: args.cursor,
+    let source = match window {
+        Some(handle) => Source::Window(WindowCaptureConfig {
+            window: handle,
+            fps: args.fps,
+            cursor: args.cursor,
+        }),
+        None => Source::Display(CaptureConfig {
+            output: args.output,
+            fps: args.fps,
+            cursor: args.cursor,
+        }),
     };
     let _mf = encode::MfRuntime::start().context("starting Media Foundation")?;
     let freq = capture::sys::qpc_frequency()?;
@@ -368,7 +427,7 @@ fn real_main(args: Args) -> Result<()> {
         thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let result = capture_thread_main(&cfg, mode, region, &stop, freq, pause);
+                let result = capture_thread_main(&source, mode, region, &stop, freq, pause);
                 // Signal through the flag, not is_finished(): this thread is
                 // still running when the main thread wakes.
                 stop.store(true, Ordering::SeqCst);
@@ -412,8 +471,13 @@ fn real_main(args: Args) -> Result<()> {
 }
 
 /// Body of the capture thread: MF runtime, sink, capture loop, finalise.
+enum Source {
+    Display(CaptureConfig),
+    Window(WindowCaptureConfig),
+}
+
 fn capture_thread_main(
-    cfg: &CaptureConfig,
+    source: &Source,
     mode: sink::Mode,
     region: Option<convert::Region>,
     stop: &AtomicBool,
@@ -423,7 +487,10 @@ fn capture_thread_main(
     encode::com_init_mta();
     let origin = capture::sys::qpc_now();
     let mut sink = sink::VideoSink::new(mode, region, origin, freq, pause);
-    let result = capture::run(cfg, stop, &mut sink);
+    let result = match source {
+        Source::Display(cfg) => capture::run(cfg, stop, &mut sink),
+        Source::Window(cfg) => capture::run_window(cfg, stop, &mut sink),
+    };
     // Finalise the file even if capture failed, so what was recorded is kept.
     let finished = sink.finish();
     info!(
@@ -480,6 +547,8 @@ mod tests {
             a,
             Args {
                 list: false,
+                list_windows: false,
+                window: None,
                 output: OutputSelector::Primary,
                 fps: 60,
                 duration: None,

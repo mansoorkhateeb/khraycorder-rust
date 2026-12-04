@@ -476,7 +476,7 @@ impl<S: FrameSink> Session<'_, S> {
     }
 }
 
-fn log_report(r: &Report) {
+pub(crate) fn log_report(r: &Report) {
     info!(
         target: "khraycorder::stats",
         sent = r.sent(),

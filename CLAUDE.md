@@ -75,7 +75,7 @@ khraycorder/
 
 Toolchain: Rust stable on the MSVC target (`x86_64-pc-windows-msvc`), pinned in `rust-toolchain.toml`. The `windows` crate needs MSVC, so don't use the GNU toolchain.
 
-Inside `capture`: every DXGI/D3D11 `unsafe` call is in `dxgi.rs`, and QPC/MMCSS/DPI calls are in `sys.rs`. `topology`, `limiter`, `stats` and `backoff` are pure and unit-tested. `session.rs` is the loop. It holds each acquired frame until just before the next `AcquireNextFrame`, which is Microsoft's recommended pattern. In milestone 2, the video processor reads the frame's texture directly while it is held, so there is no extra GPU copy.
+Inside `capture`: every DXGI/D3D11 `unsafe` call is in `dxgi.rs`, and QPC/MMCSS/DPI calls are in `sys.rs`. Window capture (WGC, window enumeration) `unsafe` calls are in `wgc.rs`, and its loop is `window_session.rs`. `topology`, `limiter`, `stats` and `backoff` are pure and unit-tested. `session.rs` is the loop. It holds each acquired frame until just before the next `AcquireNextFrame`, which is Microsoft's recommended pattern. In milestone 2, the video processor reads the frame's texture directly while it is held, so there is no extra GPU copy.
 
 ## Rust conventions
 
@@ -120,7 +120,7 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - [x] 2. Video Processor BGRA → NV12 on GPU; verify with a single-frame debug dump (`--dump-frame <path>`)
 - [x] 3. Hardware H.264 encode via MF Sink Writer to fragmented MP4 (video only); confirm "Video Encode" engine usage in Task Manager (on HD 620 it shows as "Video Decode", see gotchas)
 - [x] 4. WASAPI loopback + mic audio with A/V sync (beeps exactly 1.00 s apart; AAC round-trip delay 0; ~70 ms audio-after-video in the flash/beep test, likely the test's own SoundPlayer latency)
-- [ ] 5. Cursor, region crop, window capture (WGC), HEVC, pause/resume
+- [x] 5. Cursor, region crop, window capture (WGC), HEVC, pause/resume
 - [ ] 6. Global hotkeys, tray icon, settings window, TOML config
 - [ ] 7. Replay buffer (encoded packets in RAM, save on hotkey)
 - [ ] 8. Benchmarks vs the performance budget; record results in README
@@ -138,6 +138,7 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - **Sink Writer fMP4 + VFR is broken (measured):** Windows' fragmented-MP4 sink writes no per-fragment start time and gives the last sample of each fragment a 1/fps duration, so with uneven frame times the video track shrinks (8 s recording → 6.5 s video). That's why we mux ourselves with `tfdt` per fragment.
 - **Keyframes with VFR:** GOP is counted in frames, so a quiet desktop got a keyframe only every 10+ s. `encoder_loop` now forces one every `gop_seconds` of media time (`KeyframeClock` + `CODECAPI_AVEncVideoForceKeyFrame`). Measured: 12 s of desktop at 60 fps cap went from 1 to 6 keyframes. Milestone 7 cuts at these.
 - **Pause (Ctrl+Alt+P):** while paused the capture loop releases its frame and stops calling `AcquireNextFrame`. Desktop Duplication accumulates the changes, so the first acquire after resume returns the current screen, stamped at the resume time. Measured: a change made mid-pause shows at exactly the resume point (1.99 s in a 12 s run with 4 s paused; audio 7.98 s).
+- **WGC (window capture), measured on Windows 10:** (a) a window that isn't changing still delivers a frame every refresh, so `--window` runs at the fps cap where Desktop Duplication would skip frames (642x512 test window: ~1.4% total CPU, static frames ~90 bytes each). Win10 has no dirty-region API for WGC; a possible fix is Desktop Duplication dirty rects intersected with the window rect. (b) `GraphicsCaptureItem.Closed` did not fire when the window closed, so the loop checks `IsWindow` on every 100 ms timeout. (c) `SystemRelativeTime` is DWM's *target* present time and can be ahead of QPC now: clamp it. (d) Captures the whole window including the title bar. The yellow border can only be turned off on Windows 11.
 - **AAC MFT** rejects input samples without a timestamp (`MF_E_NO_SAMPLE_TIMESTAMP`).
 - **Encoder MFT name:** the Intel MFT publishes no friendly name, only its hardware URL and `VEN_8086`. That's enough to log and verify.
 
