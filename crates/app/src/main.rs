@@ -4,16 +4,16 @@ mod audio_thread;
 mod debug_dump;
 mod hotkey;
 mod pause;
+mod recorder;
 mod sink;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use capture::dxgi::Topology;
 use capture::topology::{attached_outputs, OutputSelector, Selection};
 use capture::{CaptureConfig, Report, WindowCaptureConfig};
@@ -361,11 +361,47 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
         None => None,
     };
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let source = match window {
+        Some(handle) => recorder::Source::Window(WindowCaptureConfig {
+            window: handle,
+            fps: args.fps,
+            cursor: args.cursor,
+        }),
+        None => recorder::Source::Display(CaptureConfig {
+            output: args.output,
+            fps: args.fps,
+            cursor: args.cursor,
+        }),
+    };
+    let output = match &args.dump_frame {
+        Some(path) => recorder::Output::Dump(path.clone()),
+        None => recorder::Output::File {
+            path: match &args.out {
+                Some(p) => p.clone(),
+                None => default_output_path(cfg.recording.output_dir.as_deref())?,
+            },
+            codec: args.codec,
+            quality: args.quality,
+            fps: args.fps,
+        },
+    };
+    let request = recorder::Request {
+        source,
+        output,
+        region: args.region,
+        system_audio: args.system_audio,
+        mic: args.mic,
+    };
+
+    // The main thread sleeps until Ctrl+C, the duration elapses, or capture
+    // ends by itself; each of those unparks it.
     let main_thread = thread::current();
-    {
-        let stop = Arc::clone(&stop);
+    let recording = {
         let main_thread = main_thread.clone();
+        recorder::Recording::start(request, move || main_thread.unpark())?
+    };
+    {
+        let stop = recording.stop_flag();
         ctrlc::set_handler(move || {
             stop.store(true, Ordering::SeqCst);
             main_thread.unpark();
@@ -373,91 +409,20 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
         .context("installing Ctrl+C handler")?;
     }
 
-    let source = match window {
-        Some(handle) => Source::Window(WindowCaptureConfig {
-            window: handle,
-            fps: args.fps,
-            cursor: args.cursor,
-        }),
-        None => Source::Display(CaptureConfig {
-            output: args.output,
-            fps: args.fps,
-            cursor: args.cursor,
-        }),
-    };
-    let _mf = encode::MfRuntime::start().context("starting Media Foundation")?;
-    let freq = capture::sys::qpc_frequency()?;
-    let pause = Arc::new(pause::PauseClock::default());
-
-    // Audio first: the encoder needs the track formats when it starts.
-    let mut audio = None;
-    if args.dump_frame.is_none() && (args.system_audio || args.mic) {
-        let mut kinds = Vec::new();
-        if args.system_audio {
-            kinds.push(audio::SourceKind::System);
-        }
-        if args.mic {
-            kinds.push(audio::SourceKind::Microphone);
-        }
-        audio = Some(audio_thread::spawn(
-            kinds,
-            freq,
-            Arc::clone(&pause),
-            Arc::clone(&stop),
-        )?);
-    }
-
-    let mode = match &args.dump_frame {
-        Some(path) => sink::Mode::Dump(path.clone()),
-        None => {
-            let path = match &args.out {
-                Some(p) => p.clone(),
-                None => default_output_path(cfg.recording.output_dir.as_deref())?,
-            };
-            info!(path = %path.display(), "output file");
-            sink::Mode::Record(sink::RecordConfig {
-                path,
-                codec: args.codec,
-                quality: args.quality,
-                fps: args.fps,
-                audio: audio
-                    .as_ref()
-                    .map(|a| (a.configs.clone(), a.targets.clone())),
-            })
-        }
-    };
-    let region = args.region;
-    let capture_thread = {
-        let stop = Arc::clone(&stop);
-        let pause = Arc::clone(&pause);
-        thread::Builder::new()
-            .name("capture".into())
-            .spawn(move || {
-                let result = capture_thread_main(&source, mode, region, &stop, freq, pause);
-                // Signal through the flag, not is_finished(): this thread is
-                // still running when the main thread wakes.
-                stop.store(true, Ordering::SeqCst);
-                main_thread.unpark();
-                result
-            })
-            .context("spawning capture thread")?
-    };
-
     // Dropped (unregistered, thread joined) when this function returns.
     let _hotkey = if args.dump_frame.is_none() {
         let mut warnings = Vec::new(); // already logged at load
         let pause_key = cfg.hotkeys.parsed(&mut warnings).pause;
         Some(
-            hotkey::HotkeyThread::spawn(Arc::clone(&pause), pause_key)
+            hotkey::HotkeyThread::spawn(recording.pause_clock(), pause_key)
                 .context("spawning hotkey thread")?,
         )
     } else {
         None
     };
 
-    // The main thread sleeps until Ctrl+C, the duration elapses, or capture exits.
     let deadline = args.duration.map(|d| Instant::now() + d);
-    while !stop.load(Ordering::SeqCst) && !capture_thread.is_finished() {
+    while !recording.is_finished() {
         match deadline {
             Some(d) => {
                 let now = Instant::now();
@@ -469,52 +434,8 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
             None => thread::park(),
         }
     }
-    stop.store(true, Ordering::SeqCst);
-
-    let totals = capture_thread
-        .join()
-        .map_err(|_| anyhow!("capture thread panicked"));
-    if let Some(a) = audio {
-        let _ = a.thread.join();
-    }
-    log_summary(&totals??);
+    log_summary(&recording.stop()?);
     Ok(())
-}
-
-/// Body of the capture thread: MF runtime, sink, capture loop, finalise.
-enum Source {
-    Display(CaptureConfig),
-    Window(WindowCaptureConfig),
-}
-
-fn capture_thread_main(
-    source: &Source,
-    mode: sink::Mode,
-    region: Option<convert::Region>,
-    stop: &AtomicBool,
-    freq: i64,
-    pause: Arc<pause::PauseClock>,
-) -> Result<Report> {
-    encode::com_init_mta();
-    let origin = capture::sys::qpc_now();
-    let mut sink = sink::VideoSink::new(mode, region, origin, freq, pause);
-    let result = match source {
-        Source::Display(cfg) => capture::run(cfg, stop, &mut sink),
-        Source::Window(cfg) => capture::run_window(cfg, stop, &mut sink),
-    };
-    // Finalise the file even if capture failed, so what was recorded is kept.
-    let finished = sink.finish();
-    info!(
-        converted = sink.converted,
-        errors = sink.errors,
-        "video pipeline summary"
-    );
-    let totals = result.context("capture failed")?;
-    finished?;
-    if let Some(e) = sink.failure.take() {
-        return Err(e);
-    }
-    Ok(totals)
 }
 
 /// `<dir>/khraycorder-<time>.mp4`; `dir` defaults to the user's Videos folder.
