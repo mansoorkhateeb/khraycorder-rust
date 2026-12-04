@@ -1,13 +1,17 @@
-//! One recording: capture thread (+ audio thread) from start to finalised
-//! file. Used by the command line and the tray alike.
+//! One capture session: capture thread (+ audio thread) and one encoder whose
+//! packets go to an optional file and an optional replay buffer. The file
+//! and the replay buffer can be started and stopped while the session runs,
+//! so recording and the replay buffer share a single encode. Used by the
+//! command line and the tray alike.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use capture::{CaptureConfig, Report, WindowCaptureConfig};
+use encode::{EncodeError, FileDone, FileSummary, OutputControl, ReplayConfig};
 use tracing::info;
 
 use crate::audio_thread::{self, AudioHandle};
@@ -20,9 +24,9 @@ pub enum Source {
 }
 
 pub enum Output {
-    /// Record to this file.
-    File {
-        path: PathBuf,
+    /// Encode. `path`: a file from the start (else only the replay buffer).
+    Encode {
+        path: Option<PathBuf>,
         codec: encode::Codec,
         quality: u32,
         fps: u32,
@@ -31,35 +35,104 @@ pub enum Output {
     Dump(PathBuf),
 }
 
+/// Told about every finished recording file (on a writer thread).
+pub type FileCallback = Arc<dyn Fn(Result<FileSummary, EncodeError>) + Send + Sync>;
+
 pub struct Request {
     pub source: Source,
     pub output: Output,
     pub region: Option<convert::Region>,
     pub system_audio: bool,
     pub mic: bool,
+    pub replay: Option<ReplayConfig>,
+    pub on_file_done: Option<FileCallback>,
+}
+
+/// What the session's outputs should be. The sink applies it when it
+/// (re)starts the encoder; the methods below apply changes to the running one.
+#[derive(Default)]
+pub struct OutputState {
+    pub control: Option<OutputControl>,
+    pub file: Option<PathBuf>,
+    pub replay: Option<ReplayConfig>,
+}
+
+pub struct Shared {
+    pub pause: PauseClock,
+    /// Mirrors `outputs.replay.is_some()` for the capture loop (no lock).
+    pub replay_on: AtomicBool,
+    pub outputs: Mutex<OutputState>,
+    pub on_file_done: Option<FileCallback>,
+}
+
+impl Shared {
+    pub fn lock(&self) -> MutexGuard<'_, OutputState> {
+        // A panic elsewhere aborts the process (panic = "abort"), so poison
+        // can't be observed in release; in debug, carry on with the data.
+        self.outputs.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn file_done(&self) -> Option<FileDone> {
+        self.on_file_done
+            .clone()
+            .map(|f| Box::new(move |r| f(r)) as FileDone)
+    }
+
+    /// Pauses or resumes the file. Returns the new state (true = paused);
+    /// `None` when no file is being written.
+    pub fn toggle_pause(&self) -> Option<bool> {
+        let o = self.lock();
+        o.file.as_ref()?;
+        let now = capture::sys::qpc_now();
+        let paused = self.pause.toggle();
+        if let Some(c) = &o.control {
+            if paused {
+                c.pause_file(now);
+            } else {
+                c.resume_file(now);
+            }
+        }
+        Some(paused)
+    }
 }
 
 pub struct Recording {
     stop: Arc<AtomicBool>,
-    pause: Arc<PauseClock>,
+    shared: Arc<Shared>,
     capture: Option<JoinHandle<Result<Report>>>,
     audio: Option<AudioHandle>,
-    path: Option<PathBuf>,
 }
 
 impl Recording {
-    /// Starts recording. `on_end` runs on the capture thread when capture
+    /// Starts a session. `on_end` runs on the capture thread when capture
     /// ends for any reason (stop requested, window closed, failure, dump
     /// done), so the owner can wake up and call [`stop`](Self::stop).
     pub fn start(req: Request, on_end: impl FnOnce() + Send + 'static) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let pause = Arc::new(PauseClock::default());
         let freq = capture::sys::qpc_frequency()?;
+        let encoding = matches!(req.output, Output::Encode { .. });
+
+        let file = match &req.output {
+            Output::Encode { path, .. } => path.clone(),
+            Output::Dump(_) => None,
+        };
+        if let Some(p) = &file {
+            info!(path = %p.display(), "output file");
+        }
+        let shared = Arc::new(Shared {
+            pause: PauseClock::default(),
+            replay_on: AtomicBool::new(req.replay.is_some()),
+            outputs: Mutex::new(OutputState {
+                control: None,
+                file,
+                replay: req.replay.filter(|_| encoding),
+            }),
+            on_file_done: req.on_file_done,
+        });
 
         // Audio first: the encoder needs the track formats when it starts.
         let mut audio = None;
-        let recording = matches!(req.output, Output::File { .. });
-        if recording && (req.system_audio || req.mic) {
+        if encoding && (req.system_audio || req.mic) {
             let mut kinds = Vec::new();
             if req.system_audio {
                 kinds.push(audio::SourceKind::System);
@@ -67,45 +140,35 @@ impl Recording {
             if req.mic {
                 kinds.push(audio::SourceKind::Microphone);
             }
-            audio = Some(audio_thread::spawn(
-                kinds,
-                freq,
-                Arc::clone(&pause),
-                Arc::clone(&stop),
-            )?);
+            audio = Some(audio_thread::spawn(kinds, freq, Arc::clone(&stop))?);
         }
 
-        let (mode, path) = match req.output {
-            Output::Dump(p) => (sink::Mode::Dump(p), None),
-            Output::File {
-                path,
+        let mode = match req.output {
+            Output::Dump(p) => sink::Mode::Dump(p),
+            Output::Encode {
                 codec,
                 quality,
                 fps,
-            } => {
-                info!(path = %path.display(), "output file");
-                let mode = sink::Mode::Record(sink::RecordConfig {
-                    path: path.clone(),
-                    codec,
-                    quality,
-                    fps,
-                    audio: audio
-                        .as_ref()
-                        .map(|a| (a.configs.clone(), a.targets.clone())),
-                });
-                (mode, Some(path))
-            }
+                ..
+            } => sink::Mode::Record(sink::RecordConfig {
+                codec,
+                quality,
+                fps,
+                audio: audio
+                    .as_ref()
+                    .map(|a| (a.configs.clone(), a.targets.clone())),
+            }),
         };
 
         let source = req.source;
         let region = req.region;
         let spawned = {
             let stop = Arc::clone(&stop);
-            let pause = Arc::clone(&pause);
+            let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("capture".into())
                 .spawn(move || {
-                    let result = capture_thread_main(&source, mode, region, &stop, freq, pause);
+                    let result = capture_thread_main(&source, mode, region, &stop, freq, shared);
                     // Also stops the audio thread if capture ended by itself.
                     stop.store(true, Ordering::SeqCst);
                     on_end();
@@ -125,29 +188,90 @@ impl Recording {
 
         Ok(Self {
             stop,
-            pause,
+            shared,
             capture: Some(capture),
             audio,
-            path,
         })
     }
 
-    /// The file being written (`None` for a frame dump).
-    pub fn path(&self) -> Option<&PathBuf> {
-        self.path.as_ref()
+    pub fn has_file(&self) -> bool {
+        self.shared.lock().file.is_some()
     }
 
-    pub fn pause_clock(&self) -> Arc<PauseClock> {
-        Arc::clone(&self.pause)
+    pub fn replay(&self) -> Option<ReplayConfig> {
+        self.shared.lock().replay
     }
 
-    /// Returns the new state (true = paused).
-    pub fn toggle_pause(&self) -> bool {
-        self.pause.toggle(capture::sys::qpc_now())
+    pub fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Starts writing `path` from now (the encoder keeps running).
+    pub fn start_file(&self, path: &Path) -> Result<()> {
+        let mut o = self.shared.lock();
+        if o.file.is_some() {
+            bail!("already recording");
+        }
+        if let Some(c) = &o.control {
+            c.start_file(path, capture::sys::qpc_now(), self.shared.file_done())
+                .context("starting the file")?;
+        }
+        // Without a control the encoder isn't up yet; it opens the file itself.
+        o.file = Some(path.to_path_buf());
+        if self.shared.pause.is_paused() {
+            self.shared.pause.toggle();
+        }
+        info!(path = %path.display(), "recording started");
+        Ok(())
+    }
+
+    /// Ends the file now; the session keeps running. The file-done callback
+    /// reports when it is complete.
+    pub fn stop_file(&self) {
+        let mut o = self.shared.lock();
+        if o.file.take().is_none() {
+            return;
+        }
+        let now = capture::sys::qpc_now();
+        if let Some(c) = &o.control {
+            c.stop_file(now);
+        }
+        if self.shared.pause.is_paused() {
+            self.shared.pause.toggle();
+        }
+    }
+
+    /// Returns the new state (true = paused); `None`: no file.
+    pub fn toggle_pause(&self) -> Option<bool> {
+        self.shared.toggle_pause()
     }
 
     pub fn is_paused(&self) -> bool {
-        self.pause.is_paused()
+        self.shared.pause.is_paused()
+    }
+
+    /// Turns the replay buffer on (or changes its size: it restarts) or off.
+    pub fn set_replay(&self, cfg: Option<ReplayConfig>) -> Result<()> {
+        let mut o = self.shared.lock();
+        o.replay = cfg;
+        self.shared.replay_on.store(cfg.is_some(), Ordering::SeqCst);
+        if let Some(c) = &o.control {
+            c.set_replay(cfg).context("changing the replay buffer")?;
+        }
+        Ok(())
+    }
+
+    /// Saves the last `seconds` of the replay buffer to `path` (on another
+    /// thread); `done` reports the result.
+    pub fn save_replay(&self, seconds: u32, path: &Path, done: FileDone) {
+        let o = self.shared.lock();
+        match &o.control {
+            Some(c) if o.replay.is_some() => c.save_replay(seconds, path, done),
+            _ => done(Err(EncodeError::Thread(
+                "replay-save",
+                "the replay buffer is not running".into(),
+            ))),
+        }
     }
 
     /// Capture has ended (or was asked to); [`stop`](Self::stop) won't block long.
@@ -160,7 +284,8 @@ impl Recording {
         Arc::clone(&self.stop)
     }
 
-    /// Stops, waits for the file to be finalised, and returns capture totals.
+    /// Stops the session, waits for the file (if any) to be finalised, and
+    /// returns capture totals.
     pub fn stop(mut self) -> Result<Report> {
         self.finish()
     }
@@ -194,13 +319,13 @@ fn capture_thread_main(
     region: Option<convert::Region>,
     stop: &AtomicBool,
     freq: i64,
-    pause: Arc<PauseClock>,
+    shared: Arc<Shared>,
 ) -> Result<Report> {
     // MF (and COM MTA) live on this thread, so the caller's thread keeps
     // whatever COM apartment it needs (the tray UI is STA).
     let _mf = encode::MfRuntime::start().context("starting Media Foundation")?;
     let origin = capture::sys::qpc_now();
-    let mut sink = sink::VideoSink::new(mode, region, origin, freq, pause);
+    let mut sink = sink::VideoSink::new(mode, region, origin, freq, shared);
     let result = match source {
         Source::Display(cfg) => capture::run(cfg, stop, &mut sink),
         Source::Window(cfg) => capture::run_window(cfg, stop, &mut sink),
@@ -236,6 +361,11 @@ pub fn recordings_dir(dir: Option<&Path>) -> Result<PathBuf> {
 /// `<recordings dir>/khraycorder-<time>.mp4`.
 pub fn default_output_path(dir: Option<&Path>) -> Result<PathBuf> {
     Ok(recordings_dir(dir)?.join(format!("khraycorder-{}.mp4", encode::local_timestamp())))
+}
+
+/// `<recordings dir>/replay-<time>.mp4`.
+pub fn replay_output_path(dir: Option<&Path>) -> Result<PathBuf> {
+    Ok(recordings_dir(dir)?.join(format!("replay-{}.mp4", encode::local_timestamp())))
 }
 
 pub fn codec(c: config::Codec) -> encode::Codec {

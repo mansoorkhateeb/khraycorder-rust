@@ -381,11 +381,11 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
     };
     let output = match &args.dump_frame {
         Some(path) => recorder::Output::Dump(path.clone()),
-        None => recorder::Output::File {
-            path: match &args.out {
+        None => recorder::Output::Encode {
+            path: Some(match &args.out {
                 Some(p) => p.clone(),
                 None => recorder::default_output_path(cfg.recording.output_dir.as_deref())?,
-            },
+            }),
             codec: args.codec,
             quality: args.quality,
             fps: args.fps,
@@ -397,6 +397,8 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
         region: args.region,
         system_audio: args.system_audio,
         mic: args.mic,
+        replay: None,
+        on_file_done: None,
     };
 
     // The main thread sleeps until Ctrl+C, the duration elapses, or capture
@@ -420,7 +422,7 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
         let mut warnings = Vec::new(); // already logged at load
         let pause_key = cfg.hotkeys.parsed(&mut warnings).pause;
         Some(
-            hotkey::HotkeyThread::spawn(recording.pause_clock(), pause_key)
+            hotkey::HotkeyThread::spawn(recording.shared(), pause_key)
                 .context("spawning hotkey thread")?,
         )
     } else {

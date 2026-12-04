@@ -196,11 +196,22 @@ impl ReplayRing {
             end_hns: self.newest_hns,
             ..Default::default()
         };
-        let total: usize = self.entries.range(first..).map(|e| e.len as usize).sum();
+        // Video from the keyframe on (by position); audio by its time, since
+        // it can arrive before the keyframe it belongs after.
+        let wanted = |i: usize, e: &Entry| {
+            if e.track as usize == VIDEO_TRACK {
+                i >= first
+            } else {
+                e.time_hns >= start_hns
+            }
+        };
+        let total: usize = (self.entries.iter().enumerate())
+            .filter(|(i, e)| wanted(*i, e))
+            .map(|(_, e)| e.len as usize)
+            .sum();
         clip.data.reserve_exact(total);
-        clip.packets.reserve_exact(self.entries.len() - first);
-        for e in self.entries.range(first..) {
-            if e.track as usize != VIDEO_TRACK && e.time_hns < start_hns {
+        for (i, e) in self.entries.iter().enumerate() {
+            if !wanted(i, e) {
                 continue;
             }
             let bytes = self.bytes(e);
@@ -253,8 +264,11 @@ impl ReplayRing {
     }
 
     fn evict(&mut self) {
+        // One GOP more than the window needs: audio reaches the ring before
+        // the video of the same moment (which waits in the encoder), so the
+        // audio for the start of a clip sits before its keyframe.
         let limit = self.newest_hns - self.cfg.window_hns;
-        while self.keys.len() >= 2 && self.keys[1].1 <= limit {
+        while self.keys.len() >= 3 && self.keys[2].1 <= limit {
             self.drop_first_gop();
         }
         while self.held > self.cfg.max_bytes && self.keys.len() >= 2 {
@@ -334,12 +348,12 @@ mod tests {
     fn keeps_the_window_from_a_keyframe() {
         let mut r = ReplayRing::new(cfg(6, usize::MAX, 1 << 16));
         feed(&mut r, 0, 20_000, 1000);
-        // Newest 19.98 s; window 6 s: first key must be at or before 13.98 s
-        // and no more than one GOP (2 s) earlier.
-        let first = r.keys[0].1;
-        assert_eq!(first, 12_000 * MS);
-        assert!(r.duration_hns() >= 6 * HNS_PER_SEC);
-        assert!(r.duration_hns() < 8 * HNS_PER_SEC);
+        // Newest 19.98 s; window 6 s: the clip start is the key at 12 s (at or
+        // before 13.98 s); one more GOP (from 10 s) is kept for early audio.
+        assert_eq!(r.keys[0].1, 10_000 * MS);
+        assert!(r.duration_hns() >= 8 * HNS_PER_SEC);
+        assert!(r.duration_hns() < 10 * HNS_PER_SEC);
+        assert_eq!(r.snapshot(6 * HNS_PER_SEC).unwrap().start_hns, 12_000 * MS);
         assert!(r.entries[0].key && r.entries[0].track == 0);
     }
 
@@ -421,5 +435,48 @@ mod tests {
         assert!(r.is_empty());
         feed(&mut r, 4000, 5000, 100);
         assert!(!r.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    const MS: i64 = 10_000;
+
+    /// Audio is pushed 350 ms ahead of the video of the same moment (the
+    /// encoder delays video): a clip must still have audio from its start.
+    #[test]
+    fn early_audio_is_kept_for_the_clip_start() {
+        let mut r = ReplayRing::new(ReplayConfig {
+            window_hns: 4 * HNS_PER_SEC,
+            max_bytes: usize::MAX,
+            chunk_bytes: 1 << 16,
+        });
+        let lag = 350;
+        let mut t = 0;
+        while t < 12_000 {
+            if t % 20 == 0 {
+                r.push(1, (t + lag) * 48, (t + lag) * MS, true, &[1; 8]);
+            }
+            if t % 100 == 0 {
+                r.push(0, t * 90, t * MS, t % 2000 == 0, &[2; 100]);
+            }
+            t += 10;
+        }
+        let clip = r.snapshot(4 * HNS_PER_SEC).unwrap();
+        assert!(clip.packets[0].track == 0 || clip.packets[0].track == 1);
+        let first_video = clip.packets.iter().find(|p| p.track == 0).unwrap();
+        assert!(first_video.key);
+        let first_audio = clip
+            .packets
+            .iter()
+            .filter(|p| p.track == 1)
+            .map(|p| p.time_hns)
+            .min();
+        // Audio packets are 20 ms apart: the first one is within 20 ms of the start.
+        let gap = first_audio.unwrap() - clip.start_hns;
+        assert!((0..20 * MS).contains(&gap), "audio starts {gap} hns after the clip");
+        assert!(clip.packets.iter().all(|p| p.time_hns >= clip.start_hns));
     }
 }

@@ -13,8 +13,6 @@ use encode::timing::qpc_to_hns;
 use encode::{AudioPort, AudioStreamConfig};
 use tracing::{info, warn};
 
-use crate::pause::PauseClock;
-
 /// Sent by the video sink whenever a file (segment) starts.
 pub struct AudioTargets {
     /// One per source, same order as the configs returned by [`spawn`].
@@ -83,17 +81,12 @@ pub struct AudioHandle {
 
 /// Opens the sources on a new thread and returns their stream formats once
 /// they are open. The thread runs until `stop` is set.
-pub fn spawn(
-    kinds: Vec<SourceKind>,
-    qpc_freq: i64,
-    pause: Arc<PauseClock>,
-    stop: Arc<AtomicBool>,
-) -> Result<AudioHandle> {
+pub fn spawn(kinds: Vec<SourceKind>, qpc_freq: i64, stop: Arc<AtomicBool>) -> Result<AudioHandle> {
     let (cfg_tx, cfg_rx) = mpsc::channel();
     let (targets_tx, targets_rx) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("audio".into())
-        .spawn(move || run(kinds, qpc_freq, pause, stop, cfg_tx, targets_rx))
+        .spawn(move || run(kinds, qpc_freq, stop, cfg_tx, targets_rx))
         .context("spawning audio thread")?;
     let configs = cfg_rx
         .recv()
@@ -109,7 +102,6 @@ pub fn spawn(
 fn run(
     kinds: Vec<SourceKind>,
     qpc_freq: i64,
-    pause: Arc<PauseClock>,
     stop: Arc<AtomicBool>,
     cfg_tx: Sender<Result<Vec<AudioStreamConfig>>>,
     targets_rx: Receiver<AudioTargets>,
@@ -162,8 +154,6 @@ fn run(
         }
 
         let now_qpc = capture::sys::qpc_now();
-        let paused_hns = qpc_to_hns(pause.paused_ticks(now_qpc), qpc_freq);
-        let is_paused = pause.is_paused();
         for track in &mut tracks {
             let mut got_packet = false;
             // Split borrows: the source drains into the rest of the track.
@@ -181,11 +171,8 @@ fn run(
                 got_packet = true;
                 stats.discontinuities += u64::from(p.discontinuity);
                 let Some(al) = aligner.as_mut() else { return };
-                if is_paused {
-                    return; // dropped; the pause clock removes this time from the file
-                }
                 let before = al.written();
-                let fix = al.on_packet(p.qpc_hns, u64::from(p.frames), paused_hns);
+                let fix = al.on_packet(p.qpc_hns, u64::from(p.frames), 0);
                 stats.silence_frames += fix.silence;
                 stats.skipped_frames += fix.skip;
                 if chunk.is_empty() {
@@ -202,10 +189,10 @@ fn run(
                     warn!(source = track.source.kind().name(), error = %e, "audio capture error; filling silence");
                 }
             }
-            if !got_packet && !is_paused {
+            if !got_packet {
                 if let Some(al) = track.aligner.as_mut() {
                     let before = al.written();
-                    let fill = al.idle(qpc_to_hns(now_qpc, qpc_freq), paused_hns, IDLE_LAG_MS);
+                    let fill = al.idle(qpc_to_hns(now_qpc, qpc_freq), 0, IDLE_LAG_MS);
                     if fill > 0 {
                         stats.silence_frames += fill;
                         track.append(before, fill, &[]);

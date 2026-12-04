@@ -124,10 +124,36 @@ impl Hotkeys {
     }
 }
 
+pub const MAX_REPLAY_SECONDS: u32 = 600;
+
+/// The replay buffer: the last few seconds kept in RAM (encoded), saved on
+/// a hotkey.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Replay {
+    /// Start it with the tray.
+    pub enabled: bool,
+    /// Length of a saved replay.
+    pub seconds: u32,
+    /// RAM cap; the oldest seconds are dropped first.
+    pub max_mb: u32,
+}
+
+impl Default for Replay {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            seconds: 30,
+            max_mb: 500,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub recording: Recording,
+    pub replay: Replay,
     pub hotkeys: Hotkeys,
 }
 
@@ -225,6 +251,22 @@ impl Config {
         {
             r.output_dir = None;
         }
+        let dr = Replay::default();
+        let rp = &mut self.replay;
+        if !(5..=MAX_REPLAY_SECONDS).contains(&rp.seconds) {
+            warnings.push(format!(
+                "replay.seconds {} is not 5-{MAX_REPLAY_SECONDS}; using {}",
+                rp.seconds, dr.seconds
+            ));
+            rp.seconds = dr.seconds;
+        }
+        if !(50..=8192).contains(&rp.max_mb) {
+            warnings.push(format!(
+                "replay.max_mb {} is not 50-8192; using {}",
+                rp.max_mb, dr.max_mb
+            ));
+            rp.max_mb = dr.max_mb;
+        }
         // Report bad hotkeys now; callers use `parsed()` for the values.
         let _ = self.hotkeys.parsed(warnings);
     }
@@ -310,5 +352,20 @@ mod tests {
         let (c, w) = Config::load(Path::new(r"Z:\definitely\not\here\config.toml"));
         assert_eq!(c, Config::default());
         assert!(w.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn replay_section_defaults_and_limits() {
+        let (c, w) = Config::from_toml("[replay]\nenabled = true\n");
+        assert!(c.replay.enabled && c.replay.seconds == 30 && c.replay.max_mb == 500);
+        assert!(w.is_empty());
+        let (c, w) = Config::from_toml("[replay]\nseconds = 2\nmax_mb = 99999\n");
+        assert_eq!((c.replay.seconds, c.replay.max_mb), (30, 500));
+        assert_eq!(w.len(), 2);
     }
 }

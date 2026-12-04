@@ -17,12 +17,12 @@
 pub mod bitstream;
 mod mft;
 pub use mux::mp4;
+mod output;
 pub mod settings;
 pub mod timing;
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -39,7 +39,10 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use bitstream::ParamSets;
 use mft::{AacEncoder, EncoderEvent, HwVideoEncoder};
-use mux::mp4::{Mp4Writer, MuxStats, TrackKind, TrackSpec};
+use mux::mp4::{MuxStats, TrackKind, TrackSpec};
+pub use mux::replay::ReplayConfig;
+pub use output::{FileDone, FileSummary, OutputControl};
+use output::{Writer, WriterMsg};
 pub use settings::{Codec, VideoSettings};
 use timing::hns_to_timescale;
 use timing::KeyframeClock;
@@ -178,23 +181,14 @@ impl AudioStreamConfig {
     }
 }
 
-enum EncMsg {
+pub(crate) enum EncMsg {
     Frame(Sendable<IMFSample>),
     Event(EncoderEvent),
     EventsClosed,
+    /// Make the first input frame at or after this time (100 ns) a keyframe:
+    /// a file starts or resumes there. Frames already queued are older.
+    ForceKey(i64),
     /// Drain and stop. Payload: end of the video track (100 ns), if known.
-    Finish(Option<i64>),
-}
-
-enum WriterMsg {
-    VideoConfig(Vec<u8>),
-    Packet {
-        track: usize,
-        pts: i64,
-        key: bool,
-        data: Vec<u8>,
-    },
-    /// Payload: end of the video track in [`VIDEO_TIMESCALE`] units.
     Finish(Option<i64>),
 }
 
@@ -258,14 +252,24 @@ impl AudioPort {
     }
 }
 
+/// Where a new encoder session sends its packets from the start. Both can be
+/// changed later through [`EncoderSession::control`].
+#[derive(Default)]
+pub struct Outputs {
+    /// A file starting at the session's origin.
+    pub file: Option<(PathBuf, Option<FileDone>)>,
+    pub replay: Option<ReplayConfig>,
+}
+
 pub struct EncoderSession {
-    path: PathBuf,
+    path: Option<PathBuf>,
     info: EncoderInfo,
     allocator: IMFVideoSampleAllocatorEx,
     _manager: IMFDXGIDeviceManager,
     enc_tx: Sender<EncMsg>,
     enc_thread: Option<JoinHandle<EncoderStats>>,
     writer_thread: Option<JoinHandle<Result<MuxStats, EncodeError>>>,
+    control: OutputControl,
     timeline: Timeline,
     ports: Vec<AudioPort>,
     origin_qpc: i64,
@@ -273,11 +277,11 @@ pub struct EncoderSession {
 }
 
 impl EncoderSession {
-    /// Creates the file, configures the hardware encoder (and an AAC encoder
-    /// per audio track) and starts the threads. `origin_qpc` is time zero.
+    /// Configures the hardware encoder (and an AAC encoder per audio track),
+    /// opens the outputs and starts the threads. `origin_qpc` is time zero.
     pub fn start(
         device: &ID3D11Device,
-        path: &Path,
+        outputs: Outputs,
         settings: VideoSettings,
         audio: &[AudioStreamConfig],
         origin_qpc: i64,
@@ -315,11 +319,19 @@ impl EncoderSession {
         // --- sample pool ----------------------------------------------------
         let allocator = create_pool(&manager, &settings)?;
 
-        // --- file + threads -------------------------------------------------
-        let file = File::create(path).map_err(|source| EncodeError::Io {
-            context: "creating the output file",
-            source,
-        })?;
+        // --- outputs + threads ----------------------------------------------
+        let Outputs { file, replay } = outputs;
+        let path = file.as_ref().map(|(p, _)| p.clone());
+        let file = match file {
+            Some((p, done)) => {
+                let f = File::create(&p).map_err(|source| EncodeError::Io {
+                    context: "creating the output file",
+                    source,
+                })?;
+                Some((f, p, done))
+            }
+            None => None,
+        };
         let mut specs = vec![TrackSpec {
             kind: TrackKind::Video {
                 codec: settings.codec,
@@ -345,9 +357,22 @@ impl EncoderSession {
 
         let (writer_tx, writer_rx) = mpsc::channel();
         let (recycle_tx, recycle_rx) = mpsc::channel();
+        // Queued before any packet: the file and the ring start at the origin.
+        if let Some((file, path, done)) = file {
+            let _ = writer_tx.send(WriterMsg::StartFile {
+                file,
+                path,
+                at_hns: 0,
+                done,
+            });
+        }
+        if replay.is_some() {
+            let _ = writer_tx.send(WriterMsg::Replay(replay));
+        }
+        let writer = Writer::new(specs, recycle_tx);
         let writer_thread = std::thread::Builder::new()
             .name("mp4-writer".into())
-            .spawn(move || writer_loop(file, specs, writer_rx, recycle_tx))
+            .spawn(move || output::writer_loop(writer, writer_rx))
             .map_err(|e| EncodeError::Thread("mp4-writer", e.to_string()))?;
 
         let (enc_tx, enc_rx) = mpsc::channel();
@@ -391,12 +416,27 @@ impl EncoderSession {
             })
             .collect();
 
-        info!(path = %path.display(), "recording started");
+        let control = OutputControl {
+            writer: writer_tx,
+            enc: enc_tx.clone(),
+            origin_qpc,
+            freq: qpc_freq,
+        };
+        match &path {
+            Some(p) => {
+                info!(path = %p.display(), replay = replay.is_some(), "encoder session started")
+            }
+            None => info!(
+                replay = replay.is_some(),
+                "encoder session started (no file)"
+            ),
+        }
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             info,
             allocator,
             _manager: manager,
+            control,
             enc_tx,
             enc_thread: Some(enc_thread),
             writer_thread: Some(writer_thread),
@@ -421,8 +461,14 @@ impl EncoderSession {
         std::mem::take(&mut self.ports)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// The file opened at the start, if any.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// A handle for changing the outputs (file, replay buffer) from any thread.
+    pub fn control(&self) -> OutputControl {
+        self.control.clone()
     }
 
     /// Takes a texture from the encoder's pool. `None` (counted) when the
@@ -500,7 +546,7 @@ impl EncoderSession {
             .join()
             .map_err(|_| EncodeError::Thread("mp4-writer", "panicked".into()))??;
         info!(
-            path = %self.path.display(),
+            path = %self.path.as_deref().map_or_else(|| "(none)".into(), |p| p.display().to_string()),
             frames_submitted = self.stats.submitted,
             pool_empty_drops = self.stats.pool_empty,
             frames_encoded = enc_stats.frames_in,
@@ -576,6 +622,7 @@ fn encoder_loop(
     com_init_mta();
     let mut stats = EncoderStats::default();
     let mut keys = KeyframeClock::new(key_interval_hns);
+    let mut force_from: Option<i64> = None;
     let mut queue: VecDeque<Sendable<IMFSample>> = VecDeque::with_capacity(POOL_MAX as usize);
     let mut credits = 0u32;
     let mut params = ParamSets::default();
@@ -642,6 +689,7 @@ fn encoder_loop(
             EncMsg::Event(EncoderEvent::DrainComplete) => break,
             EncMsg::Event(EncoderEvent::Other) => {}
             EncMsg::EventsClosed => break,
+            EncMsg::ForceKey(at) => force_from = Some(force_from.map_or(at, |f| f.min(at))),
             EncMsg::Finish(end) => finishing = Some(end),
         }
         while credits > 0 {
@@ -649,7 +697,12 @@ fn encoder_loop(
             credits -= 1;
             // SAFETY: valid sample, stamped by `submit`.
             let time = unsafe { s.0.GetSampleTime() }.unwrap_or(0);
-            if keys.on_input(time) && encoder.force_keyframe() {
+            let due = keys.on_input(time);
+            let requested = force_from.is_some_and(|f| time >= f);
+            if requested {
+                force_from = None;
+            }
+            if (due || requested) && encoder.force_keyframe() {
                 stats.forced_keyframes += 1;
             }
             match encoder.input(&s.0) {
@@ -666,93 +719,8 @@ fn encoder_loop(
         }
     }
     encoder.shutdown();
-    let end = finishing
-        .flatten()
-        .map(|hns| hns_to_timescale(hns, VIDEO_TIMESCALE));
-    let _ = writer.send(WriterMsg::Finish(end));
+    let _ = writer.send(WriterMsg::Finish(finishing.flatten()));
     stats
-}
-
-fn io_err(context: &'static str) -> impl Fn(std::io::Error) -> EncodeError {
-    move |source| EncodeError::Io { context, source }
-}
-
-/// Owns the file. Packets that arrive before the video decoder config
-/// (known from the first keyframe) are held until the header can be written.
-fn writer_loop(
-    file: File,
-    mut specs: Vec<TrackSpec>,
-    rx: Receiver<WriterMsg>,
-    recycle: Sender<Vec<u8>>,
-) -> Result<MuxStats, EncodeError> {
-    let mut file = Some(file);
-    let mut mux: Option<Mp4Writer<BufWriter<File>>> = None;
-    let mut early: Vec<(usize, i64, bool, Vec<u8>)> = Vec::new();
-    let mut failure: Option<EncodeError> = None;
-    let mut end = None;
-
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            WriterMsg::VideoConfig(cfg) => {
-                if mux.is_some() {
-                    continue;
-                }
-                if let TrackKind::Video { config, .. } = &mut specs[0].kind {
-                    *config = cfg;
-                }
-                let Some(f) = file.take() else { continue };
-                match Mp4Writer::new(BufWriter::with_capacity(1 << 20, f), specs.clone()) {
-                    Ok(mut m) => {
-                        for (track, pts, key, data) in early.drain(..) {
-                            if let Err(e) = m.push(track, pts, &data, key) {
-                                failure.get_or_insert(io_err("writing the recording")(e));
-                            }
-                        }
-                        mux = Some(m);
-                    }
-                    Err(e) => failure = Some(io_err("writing the MP4 header")(e)),
-                }
-            }
-            WriterMsg::Packet {
-                track,
-                pts,
-                key,
-                data,
-            } => match &mut mux {
-                Some(m) => {
-                    if failure.is_none() {
-                        if let Err(e) = m.push(track, pts, &data, key) {
-                            warn!(error = %e, "writing the recording failed; stopping the file");
-                            failure = Some(io_err("writing the recording")(e));
-                        }
-                    }
-                    if track == 0 {
-                        let _ = recycle.send(data);
-                    }
-                }
-                None if early.len() < 10_000 => early.push((track, pts, key, data)),
-                None => {}
-            },
-            WriterMsg::Finish(video_end) => {
-                end = video_end;
-                break;
-            }
-        }
-    }
-
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    let Some(m) = mux else {
-        warn!("no video was encoded; the file is empty");
-        return Ok(MuxStats::default());
-    };
-    let mut ends = vec![None; specs.len()];
-    ends[0] = end;
-    let (_, stats) = m
-        .finish(&ends)
-        .map_err(io_err("finalising the recording"))?;
-    Ok(stats)
 }
 
 pub(crate) fn create_attributes(size: u32) -> Result<IMFAttributes, EncodeError> {

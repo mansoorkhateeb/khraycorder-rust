@@ -5,6 +5,8 @@
 pub enum IconKind {
     /// Grey ring: running, not recording.
     Idle,
+    /// Green ring: the replay buffer is running (capturing, not recording).
+    Replay,
     /// Red dot: recording.
     Recording,
     /// Amber pause bars: recording, paused.
@@ -12,6 +14,7 @@ pub enum IconKind {
 }
 
 const GREY: [u8; 3] = [0xB0, 0xB0, 0xB0]; // BGR
+const GREEN: [u8; 3] = [0x50, 0xC8, 0x3C];
 const RED: [u8; 3] = [0x35, 0x39, 0xE5];
 const AMBER: [u8; 3] = [0x00, 0xB3, 0xFF];
 
@@ -23,7 +26,10 @@ pub fn pixels(kind: IconKind, size: u32) -> Vec<u8> {
     let inside = |x: f32, y: f32| -> Option<[u8; 3]> {
         let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
         match kind {
-            IconKind::Idle => (d <= r && d >= r - (s * 0.14).max(1.5)).then_some(GREY),
+            IconKind::Idle | IconKind::Replay => {
+                let colour = if kind == IconKind::Idle { GREY } else { GREEN };
+                (d <= r && d >= r - (s * 0.14).max(1.5)).then_some(colour)
+            }
             IconKind::Recording => (d <= r).then_some(RED),
             IconKind::Paused => {
                 let (bw, gap, h) = (s * 0.22, s * 0.16, s * 0.70);
@@ -81,6 +87,13 @@ mod tests {
         // Corners transparent; anti-aliased edge has partial alpha.
         assert_eq!(px(&p, 16, 0, 0)[3], 0);
         assert!(p.chunks(4).any(|c| c[3] > 0 && c[3] < 255));
+    }
+
+    #[test]
+    fn replay_ring_is_green() {
+        let p = pixels(IconKind::Replay, 20);
+        assert_eq!(px(&p, 20, 10, 10)[3], 0);
+        assert_eq!(px(&p, 20, 10, 2), [0x50, 0xC8, 0x3C, 255]);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_HOTKEY, WM_QUIT,
 };
 
-use crate::pause::PauseClock;
+use crate::recorder::Shared;
 
 const PAUSE_ID: i32 = 1;
 
@@ -28,11 +28,11 @@ pub struct HotkeyThread {
 impl HotkeyThread {
     /// Starts the thread. Failing to register the key (another app owns it)
     /// is logged, not fatal: recording works without pause.
-    pub fn spawn(pause: Arc<PauseClock>, key: config::Hotkey) -> std::io::Result<Self> {
+    pub fn spawn(session: Arc<Shared>, key: config::Hotkey) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("hotkey".into())
-            .spawn(move || run(&pause, key, &tx))?;
+            .spawn(move || run(&session, key, &tx))?;
         let thread_id = rx.recv().unwrap_or(0);
         Ok(Self {
             thread: Some(thread),
@@ -54,7 +54,7 @@ impl Drop for HotkeyThread {
     }
 }
 
-fn run(pause: &PauseClock, key: config::Hotkey, ready: &mpsc::Sender<u32>) {
+fn run(session: &Shared, key: config::Hotkey, ready: &mpsc::Sender<u32>) {
     let mut msg = MSG::default();
     // SAFETY: out-pointer valid for the call. Forces this thread's message
     // queue to exist before its id is published, so WM_QUIT can't be lost.
@@ -87,11 +87,10 @@ fn run(pause: &PauseClock, key: config::Hotkey, ready: &mpsc::Sender<u32>) {
             break;
         }
         if msg.message == WM_HOTKEY && msg.wParam.0 == PAUSE_ID as usize {
-            let now = capture::sys::qpc_now();
-            if pause.toggle(now) {
-                info!("recording paused");
-            } else {
-                info!("recording resumed");
+            match session.toggle_pause() {
+                Some(true) => info!("recording paused"),
+                Some(false) => info!("recording resumed"),
+                None => {}
             }
         }
     }

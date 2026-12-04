@@ -12,15 +12,15 @@ use capture::frame::FrameInfo;
 use capture::topology::Rotation as CapRotation;
 use capture::{FrameSink, ID3D11Texture2D, SinkError};
 use convert::{InputDesc, Region, Rotation, VideoConverter};
-use encode::{AudioStreamConfig, Codec, EncoderSession, VideoSettings};
+use encode::{AudioStreamConfig, Codec, EncoderSession, Outputs, VideoSettings};
 
 use crate::audio_thread::AudioTargets;
-use crate::pause::PauseClock;
+use crate::recorder::Shared;
+use std::sync::atomic::Ordering;
 use tracing::{info, warn};
 
 #[derive(Clone)]
 pub struct RecordConfig {
-    pub path: PathBuf,
     pub codec: Codec,
     pub quality: u32,
     pub fps: u32,
@@ -39,12 +39,13 @@ pub struct VideoSink {
     crop: Option<Region>,
     origin_qpc: i64,
     qpc_freq: i64,
-    pause: Arc<PauseClock>,
+    shared: Arc<Shared>,
     /// Fixed at the first start; later desktop-size changes are letterboxed.
     output_size: Option<(u32, u32)>,
     converter: Option<VideoConverter>,
     device: Option<capture::ID3D11Device>,
     encoder: Option<EncoderSession>,
+    /// Encoder starts (more than one after a device reset).
     segment: u32,
     scratch: Option<ID3D11Texture2D>,
     done: bool,
@@ -60,14 +61,14 @@ impl VideoSink {
         crop: Option<Region>,
         origin_qpc: i64,
         qpc_freq: i64,
-        pause: Arc<PauseClock>,
+        shared: Arc<Shared>,
     ) -> Self {
         Self {
             mode,
             crop,
             origin_qpc,
             qpc_freq,
-            pause,
+            shared,
             output_size: None,
             converter: None,
             device: None,
@@ -81,11 +82,11 @@ impl VideoSink {
         }
     }
 
-    /// Finalises the current file (if recording). The last frame lasts until now.
+    /// Finalises the session's outputs. A file's last frame lasts until now.
     pub fn finish(&mut self) -> Result<()> {
         if let Some(mut enc) = self.encoder.take() {
-            let now = capture::sys::qpc_now();
-            enc.finish_at(now, self.pause.paused_ticks(now))
+            self.shared.lock().control = None;
+            enc.finish_at(capture::sys::qpc_now(), 0)
                 .context("finalising recording")?;
         }
         Ok(())
@@ -107,15 +108,23 @@ impl VideoSink {
         let Some((width, height)) = self.output_size else {
             return Ok(());
         };
+        // Held while the encoder starts, so a file or replay change made
+        // meanwhile can't be missed.
+        let shared = Arc::clone(&self.shared);
+        let mut o = shared.lock();
         if let Some(mut old) = self.encoder.take() {
-            // Device changed (driver reset): close this file, continue in a new one.
-            let now = capture::sys::qpc_now();
-            if let Err(e) = old.finish_at(now, self.pause.paused_ticks(now)) {
+            // Device changed (driver reset): close this file, continue in a
+            // new one. The replay buffer starts over.
+            o.control = None;
+            if let Err(e) = old.finish_at(capture::sys::qpc_now(), 0) {
                 warn!(error = %e, "finalising previous segment failed");
             }
         }
         self.segment += 1;
-        let path = Self::segment_path(&cfg.path, self.segment);
+        let file = o
+            .file
+            .as_ref()
+            .map(|base| (Self::segment_path(base, self.segment), shared.file_done()));
         let settings = VideoSettings {
             codec: cfg.codec,
             width,
@@ -131,14 +140,23 @@ impl VideoSink {
             capture::sys::qpc_now()
         };
         let audio_configs = cfg.audio.as_ref().map_or(&[][..], |(c, _)| c.as_slice());
+        let outputs = Outputs {
+            file,
+            replay: o.replay,
+        };
         let mut enc = EncoderSession::start(
             device.device(),
-            &path,
+            outputs,
             settings,
             audio_configs,
             origin,
             self.qpc_freq,
         )?;
+        let control = enc.control();
+        if o.file.is_some() && shared.pause.is_paused() {
+            control.pause_file(capture::sys::qpc_now());
+        }
+        o.control = Some(control);
         if let Some((_, targets)) = &cfg.audio {
             let _ = targets.send(AudioTargets {
                 ports: enc.take_audio_ports(),
@@ -222,6 +240,7 @@ impl FrameSink for VideoSink {
     }
 
     fn on_frame(&mut self, texture: &ID3D11Texture2D, info: &FrameInfo) {
+        let paused = self.paused();
         let Some(conv) = self.converter.as_mut() else {
             return;
         };
@@ -230,7 +249,7 @@ impl FrameSink for VideoSink {
                 let Some(enc) = self.encoder.as_mut() else {
                     return;
                 };
-                if self.pause.is_paused() {
+                if paused {
                     return;
                 }
                 // Pool empty = encoder behind: drop this frame (counted).
@@ -244,8 +263,7 @@ impl FrameSink for VideoSink {
                 match conv.convert(texture, &frame.texture, frame.subresource, cursor) {
                     Ok(()) => {
                         self.converted += 1;
-                        let paused = self.pause.paused_ticks(info.time_qpc);
-                        enc.submit(frame, info.time_qpc, paused);
+                        enc.submit(frame, info.time_qpc, 0);
                     }
                     Err(e) => self.note_error(&e),
                 }
@@ -284,7 +302,11 @@ impl FrameSink for VideoSink {
     }
 
     fn paused(&self) -> bool {
-        matches!(self.mode, Mode::Record(_)) && self.pause.is_paused()
+        // Capture idles while a file is paused, unless the replay buffer
+        // still needs frames.
+        matches!(self.mode, Mode::Record(_))
+            && self.shared.pause.is_paused()
+            && !self.shared.replay_on.load(Ordering::Relaxed)
     }
 
     fn finished(&self) -> bool {

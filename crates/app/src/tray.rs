@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use capture::topology::OutputSelector;
@@ -40,40 +41,47 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
-    WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL,
-    WM_QUERYENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
+    TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
+    WM_NULL, WM_QUERYENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::icons::{self, IconKind};
 use crate::recorder::{self, Output, Recording, Request, Source};
 use crate::settings;
+use encode::ReplayConfig;
 
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by the capture thread when a recording ends by itself.
 const WM_RECORDING_ENDED: u32 = WM_APP + 2;
+/// A file (recording or replay) is complete. lParam: `Box<FileEvent>`.
+const WM_FILE_DONE: u32 = WM_APP + 3;
 
 const HK_START_STOP: i32 = 1;
 const HK_PAUSE: i32 = 2;
+const HK_SAVE_REPLAY: i32 = 3;
 
 const CMD_START_STOP: u32 = 1;
 const CMD_PAUSE: u32 = 2;
 const CMD_SETTINGS: u32 = 3;
 const CMD_OPEN_FOLDER: u32 = 4;
 const CMD_EXIT: u32 = 5;
+const CMD_REPLAY: u32 = 6;
+const CMD_SAVE_REPLAY: u32 = 7;
 
 const ICON_ID: u32 = 1;
 
 struct Icons {
     idle: HICON,
+    replay: HICON,
     recording: HICON,
     paused: HICON,
 }
 
 impl Drop for Icons {
     fn drop(&mut self) {
-        for h in [self.idle, self.recording, self.paused] {
+        for h in [self.idle, self.replay, self.recording, self.paused] {
             // SAFETY: icons we created and no longer use.
             let _ = unsafe { DestroyIcon(h) };
         }
@@ -85,7 +93,9 @@ struct Tray {
     cfg: config::Config,
     cfg_path: Option<PathBuf>,
     keys: config::ParsedHotkeys,
-    recording: Option<Recording>,
+    /// Capture + encoder, running while recording or the replay buffer is on.
+    session: Option<Recording>,
+    replay_on: bool,
     icons: Icons,
     /// Last saved file, for the "saved" notification's click.
     last_saved: Option<PathBuf>,
@@ -143,7 +153,8 @@ pub fn run(cfg: config::Config, cfg_path: Option<PathBuf>) -> Result<()> {
             cfg,
             cfg_path,
             keys,
-            recording: None,
+            session: None,
+            replay_on: false,
             icons,
             last_saved: None,
             taskbar_created,
@@ -152,6 +163,9 @@ pub fn run(cfg: config::Config, cfg_path: Option<PathBuf>) -> Result<()> {
     with_tray(|t| {
         t.add_icon();
         t.register_hotkeys();
+        if t.cfg.replay.enabled {
+            t.set_replay_on(true);
+        }
     });
     info!("tray ready");
 
@@ -223,6 +237,7 @@ fn make_icons() -> Result<Icons> {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as u32;
     Ok(Icons {
         idle: make_icon(IconKind::Idle, size)?,
+        replay: make_icon(IconKind::Replay, size)?,
         recording: make_icon(IconKind::Recording, size)?,
         paused: make_icon(IconKind::Paused, size)?,
     })
@@ -295,20 +310,37 @@ impl Tray {
         }
     }
 
+    /// A file is being written.
+    fn recording(&self) -> bool {
+        self.session.as_ref().is_some_and(Recording::has_file)
+    }
+
     fn state_icon_and_tip(&self) -> (HICON, String) {
         let ss = self.keys.start_stop;
-        match &self.recording {
-            None => (
-                self.icons.idle,
-                format!("khraycorder: ready ({ss} to record)"),
-            ),
-            Some(r) if r.is_paused() => (
+        let replay = if self.replay_on {
+            format!(", replay buffer on ({} to save)", self.keys.save_replay)
+        } else {
+            String::new()
+        };
+        match &self.session {
+            Some(r) if r.has_file() && r.is_paused() => (
                 self.icons.paused,
                 format!("khraycorder: paused ({} to resume)", self.keys.pause),
             ),
-            Some(_) => (
+            Some(r) if r.has_file() => (
                 self.icons.recording,
-                format!("khraycorder: recording ({ss} to stop)"),
+                format!("khraycorder: recording ({ss} to stop){replay}"),
+            ),
+            _ if self.replay_on => (
+                self.icons.replay,
+                format!(
+                    "khraycorder: replay buffer on ({} to save)",
+                    self.keys.save_replay
+                ),
+            ),
+            _ => (
+                self.icons.idle,
+                format!("khraycorder: ready ({ss} to record)"),
             ),
         }
     }
@@ -356,17 +388,27 @@ impl Tray {
     fn unregister_hotkeys(&mut self) {
         // SAFETY: our window and ids; fails harmlessly if not registered.
         unsafe {
-            let _ = UnregisterHotKey(self.hwnd, HK_START_STOP);
-            let _ = UnregisterHotKey(self.hwnd, HK_PAUSE);
+            for id in [HK_START_STOP, HK_PAUSE, HK_SAVE_REPLAY] {
+                let _ = UnregisterHotKey(self.hwnd, id);
+            }
         }
     }
 
+    /// Start/stop and pause always; save-replay only while the replay buffer
+    /// runs, so the key isn't taken from other apps for nothing.
     fn register_hotkeys(&mut self) {
-        let mut failed = Vec::new();
-        for (id, key) in [
+        let mut keys = vec![
             (HK_START_STOP, self.keys.start_stop),
             (HK_PAUSE, self.keys.pause),
-        ] {
+        ];
+        if self.replay_on {
+            keys.push((HK_SAVE_REPLAY, self.keys.save_replay));
+        } else {
+            // SAFETY: our window and id.
+            let _ = unsafe { UnregisterHotKey(self.hwnd, HK_SAVE_REPLAY) };
+        }
+        let mut failed = Vec::new();
+        for (id, key) in keys {
             // SAFETY: our window; ids are ours. Re-registering first frees the id.
             let ok = unsafe {
                 let _ = UnregisterHotKey(self.hwnd, id);
@@ -397,32 +439,37 @@ impl Tray {
         }
     }
 
-    fn start_recording(&mut self) {
-        // Re-read the file so hand edits apply to the next recording.
+    /// Re-reads the settings file so hand edits apply to the next session.
+    fn reload_recording_settings(&mut self) {
         if let Some(p) = &self.cfg_path {
             let (c, warnings) = config::Config::load(p);
             for w in warnings {
                 warn!("settings: {w}");
             }
             self.cfg.recording = c.recording;
+            self.cfg.replay = c.replay;
         }
+    }
+
+    fn replay_config(&self) -> ReplayConfig {
+        ReplayConfig::new(self.cfg.replay.seconds, self.cfg.replay.max_mb)
+    }
+
+    /// Starts capture + encoding with the given outputs.
+    fn start_session(&mut self, file: Option<PathBuf>) -> bool {
         let r = &self.cfg.recording;
-        let path = match recorder::default_output_path(r.output_dir.as_deref()) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "cannot create the recordings folder");
-                self.notify("Recording not started", &format!("{e:#}"), true);
-                return;
-            }
-        };
+        let hwnd = self.hwnd.0 as isize;
+        let on_file_done: recorder::FileCallback = Arc::new(move |result| {
+            post_file_event(hwnd, FileEvent::from_result(false, result));
+        });
         let request = Request {
             source: Source::Display(CaptureConfig {
                 output: OutputSelector::Primary,
                 fps: r.fps,
                 cursor: r.cursor,
             }),
-            output: Output::File {
-                path,
+            output: Output::Encode {
+                path: file,
                 codec: recorder::codec(r.codec),
                 quality: r.quality,
                 fps: r.fps,
@@ -430,8 +477,9 @@ impl Tray {
             region: None,
             system_audio: r.system_audio,
             mic: r.mic,
+            replay: self.replay_on.then(|| self.replay_config()),
+            on_file_done: Some(on_file_done),
         };
-        let hwnd = self.hwnd.0 as isize;
         let on_end = move || {
             // SAFETY: posting to a window handle is safe from any thread;
             // it fails harmlessly if the window is gone.
@@ -446,51 +494,78 @@ impl Tray {
         };
         match Recording::start(request, on_end) {
             Ok(rec) => {
-                info!("recording started from the tray");
-                self.recording = Some(rec);
+                self.session = Some(rec);
+                true
             }
             Err(e) => {
-                warn!(error = %format!("{e:#}"), "recording failed to start");
-                self.notify("Recording not started", &format!("{e:#}"), true);
+                warn!(error = %format!("{e:#}"), "capture failed to start");
+                self.notify("Could not start", &format!("{e:#}"), true);
+                false
             }
+        }
+    }
+
+    /// Stops capture and encoding. A file being written is finalised; its
+    /// "saved" notification comes through the file callback.
+    fn end_session(&mut self) {
+        let Some(rec) = self.session.take() else {
+            return;
+        };
+        self.refresh_icon();
+        if let Err(e) = rec.stop() {
+            warn!(error = %format!("{e:#}"), "capture ended with an error");
+            self.notify("Recording stopped", &format!("{e:#}"), true);
+        }
+    }
+
+    fn start_recording(&mut self) {
+        if self.recording() {
+            return;
+        }
+        if self.session.is_none() {
+            self.reload_recording_settings();
+        }
+        let path = match recorder::default_output_path(self.cfg.recording.output_dir.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "cannot create the recordings folder");
+                self.notify("Recording not started", &format!("{e:#}"), true);
+                return;
+            }
+        };
+        let started = match &self.session {
+            // The replay buffer's encoder is running: the file joins it.
+            Some(s) => s
+                .start_file(&path)
+                .map_err(|e| {
+                    warn!(error = %format!("{e:#}"), "recording failed to start");
+                    self.notify("Recording not started", &format!("{e:#}"), true);
+                })
+                .is_ok(),
+            None => self.start_session(Some(path)),
+        };
+        if started {
+            info!("recording started from the tray");
         }
         self.refresh_icon();
     }
 
-    /// Stops (if recording) and reports the result.
     fn stop_recording(&mut self) {
-        let Some(rec) = self.recording.take() else {
+        if !self.recording() {
             return;
-        };
-        let path = rec.path().cloned();
-        self.refresh_icon();
-        match rec.stop() {
-            Ok(_) => {
-                if let Some(p) = path {
-                    let name = p
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    info!(path = %p.display(), "recording saved");
-                    self.notify(
-                        "Recording saved",
-                        &format!("{name}\nClick to show it in its folder."),
-                        false,
-                    );
-                    self.last_saved = Some(p);
-                }
+        }
+        if self.replay_on {
+            if let Some(s) = &self.session {
+                s.stop_file();
             }
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "recording ended with an error");
-                if path.as_ref().is_some_and(|p| p.exists()) {
-                    self.last_saved = path;
-                }
-                self.notify("Recording stopped", &format!("{e:#}"), true);
-            }
+            self.refresh_icon();
+        } else {
+            self.end_session();
         }
     }
 
     fn toggle_recording(&mut self) {
-        if self.recording.is_some() {
+        if self.recording() {
             self.stop_recording();
         } else {
             self.start_recording();
@@ -498,35 +573,132 @@ impl Tray {
     }
 
     fn toggle_pause(&mut self) {
-        if let Some(r) = &self.recording {
-            let paused = r.toggle_pause();
+        if let Some(paused) = self.session.as_ref().and_then(Recording::toggle_pause) {
             info!(paused, "pause toggled from the tray");
             self.refresh_icon();
         }
     }
 
+    fn set_replay_on(&mut self, on: bool) {
+        if on == self.replay_on {
+            return;
+        }
+        self.replay_on = on;
+        if on {
+            if self.session.is_none() {
+                self.reload_recording_settings();
+            }
+            let cfg = self.replay_config();
+            let ok = match &self.session {
+                Some(s) => s.set_replay(Some(cfg)).is_ok(),
+                None => self.start_session(None),
+            };
+            if !ok {
+                self.replay_on = false;
+            } else {
+                info!(seconds = self.cfg.replay.seconds, "replay buffer on");
+            }
+        } else {
+            match &self.session {
+                Some(s) if s.has_file() => {
+                    let _ = s.set_replay(None);
+                }
+                Some(_) => self.end_session(),
+                None => {}
+            }
+            info!("replay buffer off");
+        }
+        self.register_hotkeys();
+        self.refresh_icon();
+    }
+
+    fn save_replay(&mut self) {
+        let Some(s) = self.session.as_ref().filter(|_| self.replay_on) else {
+            return;
+        };
+        let path = match recorder::replay_output_path(self.cfg.recording.output_dir.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.notify("Replay not saved", &format!("{e:#}"), true);
+                return;
+            }
+        };
+        let hwnd = self.hwnd.0 as isize;
+        s.save_replay(
+            self.cfg.replay.seconds,
+            &path,
+            Box::new(move |result| post_file_event(hwnd, FileEvent::from_result(true, result))),
+        );
+    }
+
+    /// Settings saved: a changed replay length or memory cap applies now.
+    fn apply_replay_settings(&mut self) {
+        let cfg = self.replay_config();
+        if let Some(s) = &self.session {
+            if self.replay_on && s.replay() != Some(cfg) {
+                let _ = s.set_replay(Some(cfg));
+            }
+        }
+    }
+
+    fn on_file_event(&mut self, ev: FileEvent) {
+        let what = if ev.replay { "Replay" } else { "Recording" };
+        match ev.result {
+            Ok((path, seconds)) => {
+                let name = path
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                info!(path = %path.display(), seconds, "{} saved", what.to_lowercase());
+                self.notify(
+                    &format!("{what} saved ({seconds:.0} s)"),
+                    &format!("{name}\nClick to show it in its folder."),
+                    false,
+                );
+                self.last_saved = Some(path);
+            }
+            Err(e) => {
+                warn!(error = %e, "{} not saved", what.to_lowercase());
+                self.notify(&format!("{what} not saved"), &e, true);
+            }
+        }
+    }
+
     /// Builds the popup menu (caller destroys it).
     fn build_menu(&self) -> Option<HMENU> {
-        let recording = self.recording.as_ref();
-        let start_stop = match recording {
-            Some(_) => format!("Stop recording\t{}", self.keys.start_stop),
-            None => format!("Start recording\t{}", self.keys.start_stop),
-        };
-        let pause = match recording {
-            Some(r) if r.is_paused() => format!("Resume\t{}", self.keys.pause),
-            _ => format!("Pause\t{}", self.keys.pause),
-        };
-        let pause_flags = if recording.is_some() {
-            MF_STRING
+        let recording = self.recording();
+        let start_stop = if recording {
+            format!("Stop recording\t{}", self.keys.start_stop)
         } else {
-            MF_STRING | MF_GRAYED
+            format!("Start recording\t{}", self.keys.start_stop)
+        };
+        let paused = self.session.as_ref().is_some_and(Recording::is_paused);
+        let pause = if recording && paused {
+            format!("Resume\t{}", self.keys.pause)
+        } else {
+            format!("Pause\t{}", self.keys.pause)
+        };
+        let grey_unless = |on: bool| if on { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let replay_flags = if self.replay_on {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
         };
         // SAFETY: menu handle we own; strings live for each call.
         unsafe {
             let m = CreatePopupMenu().ok()?;
-            let items: [(u32, _, Option<String>); 7] = [
+            let items: [(u32, _, Option<String>); 10] = [
                 (CMD_START_STOP, MF_STRING, Some(start_stop)),
-                (CMD_PAUSE, pause_flags, Some(pause)),
+                (CMD_PAUSE, grey_unless(recording), Some(pause)),
+                (0, MF_SEPARATOR, None),
+                (CMD_REPLAY, replay_flags, Some("Replay buffer".into())),
+                (
+                    CMD_SAVE_REPLAY,
+                    grey_unless(self.replay_on),
+                    Some(format!(
+                        "Save last {} s\t{}",
+                        self.cfg.replay.seconds, self.keys.save_replay
+                    )),
+                ),
                 (0, MF_SEPARATOR, None),
                 (CMD_SETTINGS, MF_STRING, Some("Settings…".into())),
                 (
@@ -547,13 +719,47 @@ impl Tray {
     }
 
     fn shutdown(&mut self) {
-        self.stop_recording();
+        self.end_session();
+        self.unregister_hotkeys();
         let d = self.base_data();
-        // SAFETY: our window and icon.
-        unsafe {
-            let _ = UnregisterHotKey(self.hwnd, HK_START_STOP);
-            let _ = UnregisterHotKey(self.hwnd, HK_PAUSE);
-            let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+        // SAFETY: our icon.
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &d) };
+    }
+}
+
+/// A finished file, sent from a writer thread to the UI thread.
+struct FileEvent {
+    replay: bool,
+    /// Path and duration in seconds, or the error.
+    result: Result<(PathBuf, f64), String>,
+}
+
+impl FileEvent {
+    fn from_result(replay: bool, r: Result<encode::FileSummary, encode::EncodeError>) -> Self {
+        Self {
+            replay,
+            result: r
+                .map(|s| (s.path, s.duration_hns as f64 / 1e7))
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// Hands `ev` to the tray window (WM_FILE_DONE owns the box).
+fn post_file_event(hwnd: isize, ev: FileEvent) {
+    let raw = Box::into_raw(Box::new(ev));
+    // SAFETY: posting is safe from any thread. On success the handler takes
+    // ownership of `raw`; on failure (window gone) it is freed here.
+    unsafe {
+        if PostMessageW(
+            HWND(hwnd as *mut core::ffi::c_void),
+            WM_FILE_DONE,
+            WPARAM(0),
+            LPARAM(raw as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(raw));
         }
     }
 }
@@ -640,6 +846,7 @@ pub fn apply_settings(cfg: config::Config) {
         let mut warnings = Vec::new();
         t.keys = cfg.hotkeys.parsed(&mut warnings);
         t.cfg = cfg;
+        t.apply_replay_settings();
     });
 }
 
@@ -695,6 +902,12 @@ fn run_command(hwnd: HWND, cmd: u32) {
         CMD_PAUSE => {
             with_tray(Tray::toggle_pause);
         }
+        CMD_REPLAY => {
+            with_tray(|t| t.set_replay_on(!t.replay_on));
+        }
+        CMD_SAVE_REPLAY => {
+            with_tray(Tray::save_replay);
+        }
         CMD_SETTINGS => open_settings(),
         CMD_OPEN_FOLDER => open_folder(),
         CMD_EXIT => {
@@ -738,6 +951,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 HK_PAUSE => {
                     with_tray(Tray::toggle_pause);
                 }
+                HK_SAVE_REPLAY => {
+                    with_tray(Tray::save_replay);
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -746,17 +962,36 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             // Ended by itself (error, display gone...). A stop we asked for
             // has already been handled; then this finds nothing to do.
             with_tray(|t| {
-                if t.recording.as_ref().is_some_and(Recording::is_finished) {
-                    t.stop_recording();
+                if t.session.as_ref().is_some_and(Recording::is_finished) {
+                    t.end_session();
+                    if t.replay_on {
+                        t.replay_on = false;
+                        t.register_hotkeys();
+                        t.notify(
+                            "Replay buffer stopped",
+                            "Capture ended. Turn it on again from the tray menu.",
+                            true,
+                        );
+                    }
+                    t.refresh_icon();
                 }
             });
+            LRESULT(0)
+        }
+        WM_FILE_DONE => {
+            // SAFETY: posted by post_file_event with a leaked Box<FileEvent>;
+            // ownership comes back here exactly once.
+            let ev = unsafe { Box::from_raw(lparam.0 as *mut FileEvent) };
+            if with_tray(|t| t.on_file_event(*ev)).is_none() {
+                warn!("file event arrived while the tray was busy; notification skipped");
+            }
             LRESULT(0)
         }
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 // Logging off / shutting down: finalise the file now.
-                with_tray(Tray::stop_recording);
+                with_tray(Tray::end_session);
             }
             LRESULT(0)
         }
