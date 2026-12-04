@@ -36,6 +36,7 @@ OPTIONS:
     --duration <SECS>   Stop after SECS seconds (default: until Ctrl+C)
     --out <PATH>        Output file (default: %USERPROFILE%\\Videos\\khraycorder-<time>.mp4)
     --quality <N>       Encoder quality 1-100 (default: 70)
+    --codec <C>         h264 or hevc (default: h264). Both use Quick Sync
     --no-audio          Don't record system audio (recorded by default)
     --mic               Also record the default microphone (separate track)
     --dump-frame <PATH> Debug: convert one frame, write PATH.nv12 + PATH.png, exit
@@ -112,6 +113,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
                     bail!("--quality must be between 1 and 100, got {q}");
                 }
                 out.quality = q;
+            }
+            "--codec" => {
+                let v = value(&mut it, "--codec")?;
+                out.codec = match v.to_ascii_lowercase().as_str() {
+                    "h264" | "avc" => encode::Codec::H264,
+                    "hevc" | "h265" => encode::Codec::Hevc,
+                    _ => bail!("--codec expects h264 or hevc, got `{v}`"),
+                };
             }
             "--no-audio" => out.system_audio = false,
             "--mic" => out.mic = true,
@@ -446,6 +455,15 @@ mod tests {
         assert_eq!(a.fps, 30);
         assert_eq!(a.duration, Some(Duration::from_secs(10)));
         assert!(a.list);
+    }
+
+    #[test]
+    fn codec_option() {
+        let a = parse(&["--codec", "HEVC"]).unwrap().unwrap();
+        assert_eq!(a.codec, encode::Codec::Hevc);
+        let a = parse(&["--codec", "h264"]).unwrap().unwrap();
+        assert_eq!(a.codec, encode::Codec::H264);
+        assert!(parse(&["--codec", "av1"]).is_err());
     }
 
     #[test]
