@@ -6,6 +6,7 @@ mod hotkey;
 mod icons;
 mod pause;
 mod recorder;
+mod settings;
 mod sink;
 mod tray;
 

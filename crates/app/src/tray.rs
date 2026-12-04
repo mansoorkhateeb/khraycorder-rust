@@ -42,12 +42,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
     TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
-    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL,
+    WM_QUERYENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::icons::{self, IconKind};
 use crate::recorder::{self, Output, Recording, Request, Source};
+use crate::settings;
 
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by the capture thread when a recording ends by itself.
@@ -160,6 +161,10 @@ pub fn run(cfg: config::Config, cfg_path: Option<PathBuf>) -> Result<()> {
         let r = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
         if r.0 <= 0 {
             break;
+        }
+        // Tab / Enter / Esc in the settings window.
+        if settings::pre_translate(&msg) {
+            continue;
         }
         // SAFETY: msg came from GetMessageW.
         unsafe {
@@ -346,6 +351,14 @@ impl Tray {
             if warning { NIIF_WARNING } else { NIIF_INFO } | NOTIFY_ICON_INFOTIP_FLAGS(0);
         // SAFETY: as in add_icon.
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+    }
+
+    fn unregister_hotkeys(&mut self) {
+        // SAFETY: our window and ids; fails harmlessly if not registered.
+        unsafe {
+            let _ = UnregisterHotKey(self.hwnd, HK_START_STOP);
+            let _ = UnregisterHotKey(self.hwnd, HK_PAUSE);
+        }
     }
 
     fn register_hotkeys(&mut self) {
@@ -601,10 +614,44 @@ fn shell_open(target: &Path, select: bool) {
     }
 }
 
+/// Opens the settings window. Hotkeys are unregistered while it is open so
+/// the key boxes can receive them; `settings_closed` re-registers them.
 fn open_settings() {
+    if settings::is_open() {
+        let _ = settings::open(&config::Config::default(), None); // brings it forward
+        return;
+    }
     let Some((path, cfg)) = with_tray(|t| (t.cfg_path.clone(), t.cfg.clone())) else {
         return;
     };
+    with_tray(Tray::unregister_hotkeys);
+    // Creating the window sends it messages: no tray borrow is held here.
+    if settings::open(&cfg, path.clone()) {
+        return;
+    }
+    with_tray(Tray::register_hotkeys);
+    // Fallback: edit the file directly.
+    open_settings_file(&cfg, path);
+}
+
+/// Called by the settings window after saving.
+pub fn apply_settings(cfg: config::Config) {
+    with_tray(|t| {
+        let mut warnings = Vec::new();
+        t.keys = cfg.hotkeys.parsed(&mut warnings);
+        t.cfg = cfg;
+    });
+}
+
+/// Called when the settings window is destroyed (saved or cancelled).
+pub fn settings_closed() {
+    with_tray(|t| {
+        t.register_hotkeys();
+        t.refresh_icon(); // the tooltip names the hotkeys
+    });
+}
+
+fn open_settings_file(cfg: &config::Config, path: Option<PathBuf>) {
     let Some(path) = path else {
         return;
     };
@@ -677,6 +724,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             LRESULT(0)
         }
+        // Menu commands sent as WM_COMMAND (automation, tests); the popup
+        // menu itself returns its choice directly (TPM_RETURNCMD).
+        WM_COMMAND => {
+            run_command(hwnd, (wparam.0 & 0xFFFF) as u32);
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             match wparam.0 as i32 {
                 HK_START_STOP => {
@@ -708,6 +761,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             LRESULT(0)
         }
         WM_DESTROY => {
+            // Close settings first, while the tray state is still available.
+            settings::close();
             TRAY.with(|t| {
                 if let Ok(mut g) = t.try_borrow_mut() {
                     if let Some(mut tray) = g.take() {
