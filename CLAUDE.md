@@ -122,7 +122,7 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - [x] 3. Hardware H.264 encode via MF Sink Writer to fragmented MP4 (video only); confirm "Video Encode" engine usage in Task Manager (on HD 620 it shows as "Video Decode", see gotchas)
 - [x] 4. WASAPI loopback + mic audio with A/V sync (beeps exactly 1.00 s apart; AAC round-trip delay 0; ~70 ms audio-after-video in the flash/beep test, likely the test's own SoundPlayer latency)
 - [x] 5. Cursor, region crop, window capture (WGC), HEVC, pause/resume
-- [ ] 6. Global hotkeys, tray icon, settings window, TOML config
+- [x] 6. Global hotkeys, tray icon, settings window, TOML config (tray idle 0 ms CPU; settings window checked by function and layout maths, not yet by eye)
 - [ ] 7. Replay buffer (encoded packets in RAM, save on hotkey)
 - [ ] 8. Benchmarks vs the performance budget; record results in README
 
