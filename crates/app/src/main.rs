@@ -3,9 +3,11 @@
 mod audio_thread;
 mod debug_dump;
 mod hotkey;
+mod icons;
 mod pause;
 mod recorder;
 mod sink;
+mod tray;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,12 +27,14 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 
 const USAGE: &str = "\
-khraycorder — low-overhead screen recorder (milestone 1: capture + timings)
+khraycorder — low-overhead screen recorder
 
 USAGE:
-    khraycorder [OPTIONS]
+    khraycorder              Run in the tray (hotkeys and menu)
+    khraycorder [OPTIONS]    Record from the command line
 
 OPTIONS:
+    --record            Record now (the default when any other option is given)
     --list              List adapters and displays, then exit
     --output <N>        Capture display #N from --list (default: primary)
     --list-windows      List windows that can be recorded, then exit
@@ -111,7 +115,7 @@ fn parse_args<I: IntoIterator<Item = String>>(
         duration: None,
         dump_frame: None,
         out: None,
-        codec: codec(defaults.codec),
+        codec: recorder::codec(defaults.codec),
         quality: defaults.quality,
         region: None,
         cursor: defaults.cursor,
@@ -123,6 +127,7 @@ fn parse_args<I: IntoIterator<Item = String>>(
         match arg.as_str() {
             "--list" => out.list = true,
             "--list-windows" => out.list_windows = true,
+            "--record" => {} // command-line mode (also implied by any option)
             "--window" => out.window = Some(value(&mut it, "--window")?),
             "--output" => {
                 let v = value(&mut it, "--output")?;
@@ -378,7 +383,7 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
         None => recorder::Output::File {
             path: match &args.out {
                 Some(p) => p.clone(),
-                None => default_output_path(cfg.recording.output_dir.as_deref())?,
+                None => recorder::default_output_path(cfg.recording.output_dir.as_deref())?,
             },
             codec: args.codec,
             quality: args.quality,
@@ -438,23 +443,34 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
     Ok(())
 }
 
-/// `<dir>/khraycorder-<time>.mp4`; `dir` defaults to the user's Videos folder.
-fn default_output_path(dir: Option<&std::path::Path>) -> Result<PathBuf> {
-    let dir = match dir {
-        Some(d) => d.to_path_buf(),
-        None => {
-            let profile = std::env::var_os("USERPROFILE").context("USERPROFILE is not set")?;
-            PathBuf::from(profile).join("Videos")
+/// No arguments: tray mode. Logs go to the file (the console is closed when
+/// it was opened just for us).
+fn tray_main(
+    cfg: config::Config,
+    cfg_path: Option<PathBuf>,
+    mut cfg_warnings: Vec<String>,
+) -> ExitCode {
+    tray::detach_console_if_owned();
+    let _log_guard = init_logging();
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "khraycorder starting (tray)"
+    );
+    if let Err(e) = capture::sys::enable_per_monitor_dpi_awareness() {
+        warn!(error = %e, "could not set per-monitor DPI awareness");
+    }
+    if let Some(p) = &cfg_path {
+        info!(path = %p.display(), "settings");
+    }
+    for w in cfg_warnings.drain(..) {
+        warn!("settings: {w}");
+    }
+    match tray::run(cfg, cfg_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e:#}");
+            ExitCode::FAILURE
         }
-    };
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir.join(format!("khraycorder-{}.mp4", encode::local_timestamp())))
-}
-
-fn codec(c: config::Codec) -> encode::Codec {
-    match c {
-        config::Codec::H264 => encode::Codec::H264,
-        config::Codec::Hevc => encode::Codec::Hevc,
     }
 }
 
@@ -468,7 +484,11 @@ fn main() -> ExitCode {
         }
         Err(e) => (config::Config::default(), None, vec![e.to_string()]),
     };
-    let args = match parse_args(std::env::args().skip(1), &cfg.recording) {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.is_empty() {
+        return tray_main(cfg, cfg_path, cfg_warnings);
+    }
+    let args = match parse_args(raw, &cfg.recording) {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {

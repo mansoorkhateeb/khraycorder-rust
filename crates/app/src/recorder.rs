@@ -1,7 +1,7 @@
 //! One recording: capture thread (+ audio thread) from start to finalised
 //! file. Used by the command line and the tray alike.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -39,7 +39,6 @@ pub struct Request {
     pub mic: bool,
 }
 
-#[allow(dead_code)] // `path`: read by the tray (step 3)
 pub struct Recording {
     stop: Arc<AtomicBool>,
     pause: Arc<PauseClock>,
@@ -49,7 +48,6 @@ pub struct Recording {
 }
 
 impl Recording {
-    // path, toggle_pause, is_paused: used by the tray (milestone 6 step 3).
     /// Starts recording. `on_end` runs on the capture thread when capture
     /// ends for any reason (stop requested, window closed, failure, dump
     /// done), so the owner can wake up and call [`stop`](Self::stop).
@@ -134,7 +132,6 @@ impl Recording {
         })
     }
 
-    #[allow(dead_code)]
     /// The file being written (`None` for a frame dump).
     pub fn path(&self) -> Option<&PathBuf> {
         self.path.as_ref()
@@ -144,13 +141,11 @@ impl Recording {
         Arc::clone(&self.pause)
     }
 
-    #[allow(dead_code)]
     /// Returns the new state (true = paused).
     pub fn toggle_pause(&self) -> bool {
         self.pause.toggle(capture::sys::qpc_now())
     }
 
-    #[allow(dead_code)]
     pub fn is_paused(&self) -> bool {
         self.pause.is_paused()
     }
@@ -223,4 +218,29 @@ fn capture_thread_main(
         return Err(e);
     }
     Ok(totals)
+}
+
+/// The recordings folder: `dir`, or the user's Videos folder. Created if missing.
+pub fn recordings_dir(dir: Option<&Path>) -> Result<PathBuf> {
+    let dir = match dir {
+        Some(d) => d.to_path_buf(),
+        None => {
+            let profile = std::env::var_os("USERPROFILE").context("USERPROFILE is not set")?;
+            PathBuf::from(profile).join("Videos")
+        }
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// `<recordings dir>/khraycorder-<time>.mp4`.
+pub fn default_output_path(dir: Option<&Path>) -> Result<PathBuf> {
+    Ok(recordings_dir(dir)?.join(format!("khraycorder-{}.mp4", encode::local_timestamp())))
+}
+
+pub fn codec(c: config::Codec) -> encode::Codec {
+    match c {
+        config::Codec::H264 => encode::Codec::H264,
+        config::Codec::Hevc => encode::Codec::Hevc,
+    }
 }
