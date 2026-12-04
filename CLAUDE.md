@@ -65,9 +65,9 @@ khraycorder/
 ├── crates/
 │   ├── capture/          # adapter selection, Desktop Duplication, WGC, cursor
 │   ├── convert/          # D3D11 Video Processor: BGRA -> NV12, crop
-│   ├── encode/           # Media Foundation hardware MFT / Sink Writer, codec settings
+│   ├── encode/           # Quick Sync MFT + AAC, writer thread outputs (file, replay), codec settings
 │   ├── audio/            # WASAPI loopback + mic, AAC
-│   ├── mux/              # container writing, replay buffer
+│   ├── mux/              # fragmented-MP4 writer, replay ring (pure Rust)
 │   ├── config/           # TOML config in %APPDATA%\khraycorder
 │   └── app/              # binary: tray, hotkeys, settings window, orchestration
 └── README.md             # includes the benchmark results table
@@ -123,7 +123,7 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - [x] 4. WASAPI loopback + mic audio with A/V sync (beeps exactly 1.00 s apart; AAC round-trip delay 0; ~70 ms audio-after-video in the flash/beep test, likely the test's own SoundPlayer latency)
 - [x] 5. Cursor, region crop, window capture (WGC), HEVC, pause/resume
 - [x] 6. Global hotkeys, tray icon, settings window, TOML config (tray idle 0 ms CPU; settings window checked by function and layout maths, not yet by eye)
-- [ ] 7. Replay buffer (encoded packets in RAM, save on hotkey)
+- [x] 7. Replay buffer (encoded packets in RAM, save on hotkey): shares the recording encoder; tray toggle + Ctrl+Alt+S (hotkey registration verified, the key itself not pressed in tests)
 - [ ] 8. Benchmarks vs the performance budget; record results in README
 
 ## Known risks / gotchas
@@ -138,7 +138,8 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - **MF sample pool buffers** start with a current length of 0. `WriteSample` then fails with E_INVALIDARG, so set the length to the buffer's maximum before submitting.
 - **Sink Writer fMP4 + VFR is broken (measured):** Windows' fragmented-MP4 sink writes no per-fragment start time and gives the last sample of each fragment a 1/fps duration, so with uneven frame times the video track shrinks (8 s recording → 6.5 s video). That's why we mux ourselves with `tfdt` per fragment.
 - **Keyframes with VFR:** GOP is counted in frames, so a quiet desktop got a keyframe only every 10+ s. `encoder_loop` now forces one every `gop_seconds` of media time (`KeyframeClock` + `CODECAPI_AVEncVideoForceKeyFrame`). Measured: 12 s of desktop at 60 fps cap went from 1 to 6 keyframes. Milestone 7 cuts at these.
-- **Pause (Ctrl+Alt+P):** while paused the capture loop releases its frame and stops calling `AcquireNextFrame`. Desktop Duplication accumulates the changes, so the first acquire after resume returns the current screen, stamped at the resume time. Measured: a change made mid-pause shows at exactly the resume point (1.99 s in a 12 s run with 4 s paused; audio 7.98 s).
+- **Pause (Ctrl+Alt+P):** the file output (`encode/output.rs`, `FileClock`) cuts the paused span out of the file's time base; capture and audio timestamps stay continuous. When no replay buffer needs frames, the capture loop also releases its frame and stops calling `AcquireNextFrame`. Desktop Duplication accumulates the changes, so the first acquire after resume returns the current screen, stamped at the resume time. Measured (before the file-side pause, same capture behaviour): a change made mid-pause shows at exactly the resume point (1.99 s in a 12 s run with 4 s paused; audio 7.98 s).
+- **Replay buffer + recording share one encoder (user decision, 2026-12-05):** a capture session's writer thread feeds an optional file and an optional `mux::replay::ReplayRing`; the tray starts/stops either through `OutputControl` while the session runs. A file starting or resuming needs a keyframe: it must be forced on the first frame *stamped at or after* that moment (`EncMsg::ForceKey(at)`); forcing "the next input frame" hit an older queued frame and lost up to 2 s. Audio reaches the writer ~0.35 s before the video of the same moment, so the ring keeps one extra GOP and picks clip audio by timestamp. Measured: replay buffer alone ~0.4% CPU, ~100 MB process RAM at 1366x768.
 - **WGC (window capture), measured on Windows 10:** (a) a window that isn't changing still delivers a frame every refresh, so `--window` runs at the fps cap where Desktop Duplication would skip frames (642x512 test window: ~1.4% total CPU, static frames ~90 bytes each). Win10 has no dirty-region API for WGC; a possible fix is Desktop Duplication dirty rects intersected with the window rect. (b) `GraphicsCaptureItem.Closed` did not fire when the window closed, so the loop checks `IsWindow` on every 100 ms timeout. (c) `SystemRelativeTime` is DWM's *target* present time and can be ahead of QPC now: clamp it. (d) Captures the whole window including the title bar. The yellow border can only be turned off on Windows 11.
 - **AAC MFT** rejects input samples without a timestamp (`MF_E_NO_SAMPLE_TIMESTAMP`).
 - **Encoder MFT name:** the Intel MFT publishes no friendly name, only its hardware URL and `VEN_8086`. That's enough to log and verify.
