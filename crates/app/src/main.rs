@@ -37,6 +37,8 @@ OPTIONS:
     --out <PATH>        Output file (default: %USERPROFILE%\\Videos\\khraycorder-<time>.mp4)
     --quality <N>       Encoder quality 1-100 (default: 70)
     --codec <C>         h264 or hevc (default: h264). Both use Quick Sync
+    --region <X,Y,W,H>  Record only this part of the display (display pixels,
+                        rounded down to even numbers)
     --no-audio          Don't record system audio (recorded by default)
     --mic               Also record the default microphone (separate track)
     --dump-frame <PATH> Debug: convert one frame, write PATH.nv12 + PATH.png, exit
@@ -54,8 +56,30 @@ struct Args {
     out: Option<PathBuf>,
     codec: encode::Codec,
     quality: u32,
+    region: Option<convert::Region>,
     system_audio: bool,
     mic: bool,
+}
+
+/// `x,y,w,h` in display pixels. Odd values are rounded down to even later.
+fn parse_region(v: &str) -> Result<convert::Region> {
+    let n: Vec<u32> = v
+        .split(',')
+        .map(|p| p.trim().parse::<u32>())
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("--region expects x,y,width,height, got `{v}`"))?;
+    let [x, y, width, height] = n[..] else {
+        bail!("--region expects 4 numbers (x,y,width,height), got `{v}`");
+    };
+    if width < 2 || height < 2 {
+        bail!("--region width and height must be at least 2");
+    }
+    Ok(convert::Region {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
 /// `Ok(None)` means help was printed.
@@ -69,6 +93,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
         out: None,
         codec: encode::Codec::H264,
         quality: 70,
+        region: None,
         system_audio: true,
         mic: false,
     };
@@ -122,6 +147,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
                     _ => bail!("--codec expects h264 or hevc, got `{v}`"),
                 };
             }
+            "--region" => out.region = Some(parse_region(&value(&mut it, "--region")?)?),
             "--no-audio" => out.system_audio = false,
             "--mic" => out.mic = true,
             "--dump-frame" => {
@@ -323,13 +349,14 @@ fn real_main(args: Args) -> Result<()> {
             })
         }
     };
+    let region = args.region;
     let capture_thread = {
         let stop = Arc::clone(&stop);
         let pause = Arc::clone(&pause);
         thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let result = capture_thread_main(&cfg, mode, &stop, freq, pause);
+                let result = capture_thread_main(&cfg, mode, region, &stop, freq, pause);
                 // Signal through the flag, not is_finished(): this thread is
                 // still running when the main thread wakes.
                 stop.store(true, Ordering::SeqCst);
@@ -369,13 +396,14 @@ fn real_main(args: Args) -> Result<()> {
 fn capture_thread_main(
     cfg: &CaptureConfig,
     mode: sink::Mode,
+    region: Option<convert::Region>,
     stop: &AtomicBool,
     freq: i64,
     pause: Arc<pause::PauseClock>,
 ) -> Result<Report> {
     encode::com_init_mta();
     let origin = capture::sys::qpc_now();
-    let mut sink = sink::VideoSink::new(mode, None, origin, freq, pause);
+    let mut sink = sink::VideoSink::new(mode, region, origin, freq, pause);
     let result = capture::run(cfg, stop, &mut sink);
     // Finalise the file even if capture failed, so what was recorded is kept.
     let finished = sink.finish();
@@ -440,6 +468,7 @@ mod tests {
                 out: None,
                 codec: encode::Codec::H264,
                 quality: 70,
+                region: None,
                 system_audio: true,
                 mic: false,
             }
@@ -464,6 +493,23 @@ mod tests {
         let a = parse(&["--codec", "h264"]).unwrap().unwrap();
         assert_eq!(a.codec, encode::Codec::H264);
         assert!(parse(&["--codec", "av1"]).is_err());
+    }
+
+    #[test]
+    fn region_option() {
+        let a = parse(&["--region", "100, 50,641,481"]).unwrap().unwrap();
+        assert_eq!(
+            a.region,
+            Some(convert::Region {
+                x: 100,
+                y: 50,
+                width: 641,
+                height: 481
+            })
+        );
+        assert!(parse(&["--region", "1,2,3"]).is_err());
+        assert!(parse(&["--region", "1,2,3,x"]).is_err());
+        assert!(parse(&["--region", "0,0,1,100"]).is_err());
     }
 
     #[test]
