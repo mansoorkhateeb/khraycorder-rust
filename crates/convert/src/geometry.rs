@@ -97,9 +97,120 @@ pub fn fit_rect(src_width: u32, src_height: u32, dst_width: u32, dst_height: u32
     }
 }
 
+/// Signed pixel rectangle (edges), as the video processor takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Edges {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Where to blend a `cw`×`ch` cursor whose top-left is at (`x`, `y`) in
+/// input pixels. `view` is the part of the input being recorded (crop or
+/// whole input) and `picture` where it lands in the output. Returns the
+/// part of the cursor image to use and its destination, clipped to the
+/// picture; `None` if the cursor is outside it.
+pub fn cursor_rects(
+    x: i32,
+    y: i32,
+    cw: u32,
+    ch: u32,
+    view: Region,
+    picture: Region,
+) -> Option<(Edges, Edges)> {
+    if view.width == 0 || view.height == 0 {
+        return None;
+    }
+    let (x, y) = (i64::from(x), i64::from(y));
+    let (vx, vy) = (i64::from(view.x), i64::from(view.y));
+    let (vw, vh) = (i64::from(view.width), i64::from(view.height));
+    let ix0 = x.max(vx);
+    let iy0 = y.max(vy);
+    let ix1 = (x + i64::from(cw)).min(vx + vw);
+    let iy1 = (y + i64::from(ch)).min(vy + vh);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return None;
+    }
+    let (px, py) = (i64::from(picture.x), i64::from(picture.y));
+    let (pw, ph) = (i64::from(picture.width), i64::from(picture.height));
+    let dst = Edges {
+        left: (px + (ix0 - vx) * pw / vw) as i32,
+        top: (py + (iy0 - vy) * ph / vh) as i32,
+        right: (px + (ix1 - vx) * pw / vw) as i32,
+        bottom: (py + (iy1 - vy) * ph / vh) as i32,
+    };
+    if dst.right <= dst.left || dst.bottom <= dst.top {
+        return None;
+    }
+    let src = Edges {
+        left: (ix0 - x) as i32,
+        top: (iy0 - y) as i32,
+        right: (ix1 - x) as i32,
+        bottom: (iy1 - y) as i32,
+    };
+    Some((src, dst))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn e(left: i32, top: i32, right: i32, bottom: i32) -> Edges {
+        Edges {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn cursor_unscaled() {
+        let full = r(0, 0, 1366, 768);
+        assert_eq!(
+            cursor_rects(100, 200, 32, 32, full, full),
+            Some((e(0, 0, 32, 32), e(100, 200, 132, 232)))
+        );
+    }
+
+    #[test]
+    fn cursor_clipped_at_edges() {
+        let full = r(0, 0, 1366, 768);
+        // Hanging off the right/bottom edge.
+        assert_eq!(
+            cursor_rects(1350, 760, 32, 32, full, full),
+            Some((e(0, 0, 16, 8), e(1350, 760, 1366, 768)))
+        );
+        // Negative position (shape's top-left above/left of the screen).
+        assert_eq!(
+            cursor_rects(-5, -3, 32, 32, full, full),
+            Some((e(5, 3, 32, 32), e(0, 0, 27, 29)))
+        );
+        assert_eq!(cursor_rects(1366, 0, 32, 32, full, full), None);
+    }
+
+    #[test]
+    fn cursor_in_crop() {
+        let crop = r(100, 50, 640, 480);
+        let out = r(0, 0, 640, 480);
+        assert_eq!(
+            cursor_rects(110, 60, 32, 32, crop, out),
+            Some((e(0, 0, 32, 32), e(10, 10, 42, 42)))
+        );
+        assert_eq!(cursor_rects(10, 10, 32, 32, crop, out), None);
+    }
+
+    #[test]
+    fn cursor_scaled_into_letterbox() {
+        // 2732x1536 desktop shown at half size in a 1366x768 output.
+        let view = r(0, 0, 2732, 1536);
+        let pic = r(0, 0, 1366, 768);
+        assert_eq!(
+            cursor_rects(200, 100, 64, 64, view, pic),
+            Some((e(0, 0, 64, 64), e(100, 50, 132, 82)))
+        );
+    }
 
     fn r(x: u32, y: u32, width: u32, height: u32) -> Region {
         Region {

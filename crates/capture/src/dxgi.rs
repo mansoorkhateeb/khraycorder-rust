@@ -18,9 +18,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
     IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 
+use crate::cursor::{CursorImage, CursorPos, ShapeKind};
 use crate::error::WinContext;
 use crate::frame::FrameInfo;
 use crate::topology::{AdapterInfo, OutputInfo, OutputSelector, Rect, Rotation, Selection};
@@ -317,12 +318,56 @@ impl Duplication {
         // QueryInterface only: no allocation. Valid until the next acquire/release.
         self.texture = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok());
 
+        let p = info.PointerPosition;
         Ok(Acquired::Frame(FrameInfo {
             last_present_qpc: info.LastPresentTime,
+            last_mouse_update_qpc: info.LastMouseUpdateTime,
             accumulated_frames: info.AccumulatedFrames,
             rects_coalesced: info.RectsCoalesced.as_bool(),
             protected_content_masked: info.ProtectedContentMaskedOut.as_bool(),
+            pointer: CursorPos {
+                visible: p.Visible.as_bool(),
+                x: p.Position.x,
+                y: p.Position.y,
+            },
+            pointer_shape_size: info.PointerShapeBufferSize,
+            time_qpc: info.LastPresentTime,
+            cursor: CursorPos::default(),
         }))
+    }
+
+    /// Fetches the new pointer shape of the held frame into `out`, using
+    /// `raw` as scratch. Only call when the frame reported a shape change
+    /// (rare: not per frame). `Ok(false)`: unknown or malformed shape.
+    pub(crate) fn pointer_shape(
+        &self,
+        size: u32,
+        raw: &mut Vec<u8>,
+        out: &mut CursorImage,
+    ) -> windows::core::Result<bool> {
+        if raw.len() < size as usize {
+            raw.resize(size as usize, 0);
+        }
+        let mut required = 0u32;
+        let mut si = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        // SAFETY: a frame is held (shape data belongs to it); `raw` has at
+        // least `size` writable bytes; out-pointers live for the call.
+        unsafe {
+            self.dup
+                .GetFramePointerShape(size, raw.as_mut_ptr().cast(), &mut required, &mut si)
+        }?;
+        let Some(kind) = ShapeKind::from_dxgi(si.Type) else {
+            return Ok(false);
+        };
+        let len = (required as usize).min(raw.len());
+        Ok(crate::cursor::convert_shape(
+            kind,
+            si.Width,
+            si.Height,
+            si.Pitch,
+            &raw[..len],
+            out,
+        ))
     }
 
     /// The desktop image of the frame currently held (BGRA, GPU memory).

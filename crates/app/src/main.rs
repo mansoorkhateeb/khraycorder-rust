@@ -39,6 +39,7 @@ OPTIONS:
     --codec <C>         h264 or hevc (default: h264). Both use Quick Sync
     --region <X,Y,W,H>  Record only this part of the display (display pixels,
                         rounded down to even numbers)
+    --no-cursor         Don't draw the mouse pointer
     --no-audio          Don't record system audio (recorded by default)
     --mic               Also record the default microphone (separate track)
     --dump-frame <PATH> Debug: convert one frame, write PATH.nv12 + PATH.png, exit
@@ -57,6 +58,7 @@ struct Args {
     codec: encode::Codec,
     quality: u32,
     region: Option<convert::Region>,
+    cursor: bool,
     system_audio: bool,
     mic: bool,
 }
@@ -94,6 +96,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
         codec: encode::Codec::H264,
         quality: 70,
         region: None,
+        cursor: true,
         system_audio: true,
         mic: false,
     };
@@ -148,6 +151,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Args>> {
                 };
             }
             "--region" => out.region = Some(parse_region(&value(&mut it, "--region")?)?),
+            "--no-cursor" => out.cursor = false,
             "--no-audio" => out.system_audio = false,
             "--mic" => out.mic = true,
             "--dump-frame" => {
@@ -265,9 +269,12 @@ fn print_topology(topo: &Topology) {
 fn log_summary(r: &Report) {
     info!(
         seconds = %format!("{:.1}", r.seconds),
-        acquired = r.acquired,
+        sent = r.sent(),
+        avg_fps = %format!("{:.1}", r.sent_fps()),
         accepted = r.accepted,
-        avg_fps = %format!("{:.1}", r.accepted_fps()),
+        pointer_frames = r.pointer_frames,
+        flushed = r.flushed,
+        acquired = r.acquired,
         rate_skipped = r.rate_skipped,
         mouse_only = r.mouse_only,
         timeouts = r.timeouts,
@@ -307,6 +314,7 @@ fn real_main(args: Args) -> Result<()> {
     let cfg = CaptureConfig {
         output: args.output,
         fps: args.fps,
+        cursor: args.cursor,
     };
     let _mf = encode::MfRuntime::start().context("starting Media Foundation")?;
     let freq = capture::sys::qpc_frequency()?;
@@ -469,6 +477,7 @@ mod tests {
                 codec: encode::Codec::H264,
                 quality: 70,
                 region: None,
+                cursor: true,
                 system_audio: true,
                 mic: false,
             }

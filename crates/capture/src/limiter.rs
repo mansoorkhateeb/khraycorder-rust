@@ -26,6 +26,12 @@ impl FrameLimiter {
         self.next_due = None;
     }
 
+    /// Earliest time `accept` would take a frame (`None`: right away).
+    #[inline]
+    pub(crate) fn earliest(&self) -> Option<i64> {
+        self.next_due.map(|due| due - self.tolerance)
+    }
+
     #[inline]
     pub(crate) fn accept(&mut self, present_qpc: i64) -> bool {
         let t = present_qpc;

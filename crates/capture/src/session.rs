@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use crate::backoff::Backoff;
+use crate::cursor::{CursorImage, CursorPos};
 use crate::dxgi::DuplicationDesc;
 use crate::dxgi::{Acquired, D3dDevice, Duplication, Topology};
 use crate::error::Hr;
@@ -37,6 +38,10 @@ const DUPLICATION_FAILURES_BEFORE_FULL_REBUILD: u32 = 3;
 pub struct CaptureConfig {
     pub output: OutputSelector,
     pub fps: u32,
+    /// Track the mouse pointer: frames carry its position, shape changes go
+    /// to [`FrameSink::on_cursor_shape`], and pointer-only moves count as
+    /// new frames.
+    pub cursor: bool,
 }
 
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
@@ -54,6 +59,10 @@ pub trait FrameSink {
 
     /// No new desktop content this iteration (timeout or mouse-only update).
     fn on_idle(&mut self, _now_qpc: i64) {}
+
+    /// The pointer shape changed (or the sink restarted and needs it again).
+    /// Rare; may allocate.
+    fn on_cursor_shape(&mut self, _image: &CursorImage) {}
 
     /// Polled once per loop iteration; `true` ends capture cleanly.
     fn finished(&self) -> bool {
@@ -96,6 +105,10 @@ pub fn run<S: FrameSink>(
         backoff: Backoff::new(freq),
         outage: None,
         freq,
+        cursor: CursorPos::default(),
+        shape_raw: Vec::new(),
+        shape: CursorImage::default(),
+        pending: None,
         sink,
     };
     info!(fps_cap = cfg.fps, "capture running");
@@ -219,6 +232,15 @@ struct Session<'a, S: FrameSink> {
     backoff: Backoff,
     outage: Option<Outage>,
     freq: i64,
+    /// Latest pointer state (output pixels).
+    cursor: CursorPos,
+    /// Scratch for raw pointer shapes, and the converted current shape.
+    shape_raw: Vec<u8>,
+    shape: CursorImage,
+    /// A frame the rate cap skipped, still held. If nothing newer is
+    /// accepted by its due time it is sent then, so the last change before
+    /// the screen goes quiet is never lost.
+    pending: Option<FrameInfo>,
     sink: &'a mut S,
 }
 
@@ -238,23 +260,86 @@ impl<S: FrameSink> Session<'_, S> {
             return Ok(());
         };
 
+        // A skipped frame is still held: wait for its slot (at most one frame
+        // interval; new presents accumulate meanwhile), then send it before
+        // acquiring, which would release it.
+        if let Some(p) = self.pending {
+            let now = qpc_now();
+            let earliest = self.limiter.earliest().unwrap_or(now);
+            if now < earliest {
+                let ms =
+                    ((earliest - now) * 1_000 / self.freq.max(1)).clamp(1, STOP_POLL_MS as i64);
+                std::thread::sleep(Duration::from_millis(ms as u64));
+                return Ok(());
+            }
+            self.pending = None;
+            if let Some(tex) = dup.texture() {
+                self.limiter.accept(now);
+                self.stats.on_flush();
+                self.sink.on_frame(tex, &p);
+            }
+        }
+
         match dup.acquire(ACQUIRE_TIMEOUT_MS) {
             Ok(Acquired::Timeout) => {
                 self.stats.on_timeout();
                 self.sink.on_idle(qpc_now());
             }
-            Ok(Acquired::Frame(f)) => {
+            Ok(Acquired::Frame(mut f)) => {
                 let acquired_at = qpc_now();
-                if f.accumulated_frames == 0 {
+                let mut cursor_changed = false;
+                if self.cfg.cursor {
+                    if f.last_mouse_update_qpc != 0 && f.pointer != self.cursor {
+                        self.cursor = f.pointer;
+                        cursor_changed = true;
+                    }
+                    if f.pointer_shape_size != 0 {
+                        match dup.pointer_shape(
+                            f.pointer_shape_size,
+                            &mut self.shape_raw,
+                            &mut self.shape,
+                        ) {
+                            Ok(true) => {
+                                self.sink.on_cursor_shape(&self.shape);
+                                cursor_changed = true;
+                            }
+                            Ok(false) => debug!("unsupported pointer shape ignored"),
+                            Err(e) => debug!(error = %e, "GetFramePointerShape failed"),
+                        }
+                    }
+                    f.cursor = self.cursor;
+                }
+                let is_frame = if f.accumulated_frames == 0 {
                     self.stats.on_mouse_only();
-                    self.sink.on_idle(acquired_at);
+                    // Pointer-only update: a new frame only if we draw the
+                    // pointer and it changed. The desktop image is unchanged.
+                    if cursor_changed {
+                        f.time_qpc = if f.last_mouse_update_qpc != 0 {
+                            f.last_mouse_update_qpc
+                        } else {
+                            acquired_at
+                        };
+                        true
+                    } else {
+                        self.sink.on_idle(acquired_at);
+                        false
+                    }
                 } else {
-                    let accepted = self.limiter.accept(f.last_present_qpc);
-                    self.stats.on_frame(&f, accepted, acquired_at);
+                    true
+                };
+                if is_frame {
+                    let accepted = self.limiter.accept(f.time_qpc);
+                    if f.accumulated_frames != 0 {
+                        self.stats.on_frame(&f, accepted, acquired_at);
+                    } else {
+                        self.stats.on_pointer_frame(accepted);
+                    }
                     if accepted {
                         if let Some(tex) = dup.texture() {
                             self.sink.on_frame(tex, &f);
                         }
+                    } else {
+                        self.pending = Some(f);
                     }
                 }
             }
@@ -267,6 +352,7 @@ impl<S: FrameSink> Session<'_, S> {
         let rebuild = rebuild_for(err.code());
         warn!(error = %err, hresult = %Hr(err.code()), ?rebuild, "capture interrupted; recovering");
         self.stats.on_interruption();
+        self.pending = None;
         match rebuild {
             Rebuild::Duplication => {
                 if let Some(p) = self.pipeline.as_mut() {
@@ -315,6 +401,10 @@ impl<S: FrameSink> Session<'_, S> {
         match p.start_duplication() {
             Ok(()) => {
                 p.notify_sink(self.sink)?;
+                if self.shape.width > 0 {
+                    // The sink may have rebuilt its converter: give it the shape again.
+                    self.sink.on_cursor_shape(&self.shape);
+                }
                 self.backoff.reset();
                 self.limiter.reset();
                 if let Some(o) = self.outage.take() {
@@ -346,31 +436,24 @@ impl<S: FrameSink> Session<'_, S> {
 }
 
 fn log_report(r: &Report) {
-    match r.latency_us {
-        Some(l) => info!(
-            target: "khraycorder::stats",
-            acquired = r.acquired,
-            accepted = r.accepted,
-            rate_skipped = r.rate_skipped,
-            mouse_only = r.mouse_only,
-            timeouts = r.timeouts,
-            missed = r.missed,
-            protected = r.protected_masked,
-            interruptions = r.interruptions,
-            lat_min_us = l.min,
-            lat_avg_us = l.avg,
-            lat_max_us = l.max,
-            "capture 1s"
-        ),
-        None => info!(
-            target: "khraycorder::stats",
-            acquired = r.acquired,
-            mouse_only = r.mouse_only,
-            timeouts = r.timeouts,
-            interruptions = r.interruptions,
-            "capture 1s (no new frames)"
-        ),
-    }
+    info!(
+        target: "khraycorder::stats",
+        sent = r.sent(),
+        accepted = r.accepted,
+        pointer_frames = r.pointer_frames,
+        flushed = r.flushed,
+        acquired = r.acquired,
+        rate_skipped = r.rate_skipped,
+        mouse_only = r.mouse_only,
+        timeouts = r.timeouts,
+        missed = r.missed,
+        protected = r.protected_masked,
+        interruptions = r.interruptions,
+        lat_min_us = r.latency_us.map(|l| l.min),
+        lat_avg_us = r.latency_us.map(|l| l.avg),
+        lat_max_us = r.latency_us.map(|l| l.max),
+        "capture 1s"
+    );
 }
 
 #[cfg(test)]

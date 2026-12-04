@@ -6,6 +6,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use capture::cursor::CursorImage;
 use capture::dxgi::{D3dDevice, DuplicationDesc};
 use capture::frame::FrameInfo;
 use capture::topology::Rotation as CapRotation;
@@ -236,11 +237,15 @@ impl FrameSink for VideoSink {
                 let Some(frame) = enc.acquire_frame() else {
                     return;
                 };
-                match conv.convert(texture, &frame.texture, frame.subresource) {
+                let cursor = info
+                    .cursor
+                    .visible
+                    .then_some((info.cursor.x, info.cursor.y));
+                match conv.convert(texture, &frame.texture, frame.subresource, cursor) {
                     Ok(()) => {
                         self.converted += 1;
-                        let paused = self.pause.paused_ticks(info.last_present_qpc);
-                        enc.submit(frame, info.last_present_qpc, paused);
+                        let paused = self.pause.paused_ticks(info.time_qpc);
+                        enc.submit(frame, info.time_qpc, paused);
                     }
                     Err(e) => self.note_error(&e),
                 }
@@ -253,7 +258,11 @@ impl FrameSink for VideoSink {
                     return;
                 };
                 let path = path.clone();
-                if let Err(e) = conv.convert(texture, &dst, 0) {
+                let cursor = info
+                    .cursor
+                    .visible
+                    .then_some((info.cursor.x, info.cursor.y));
+                if let Err(e) = conv.convert(texture, &dst, 0, cursor) {
                     self.note_error(&e);
                     return;
                 }
@@ -262,6 +271,14 @@ impl FrameSink for VideoSink {
                 if let Err(e) = self.write_dump(&path, &dst) {
                     self.failure = Some(e.context("frame dump"));
                 }
+            }
+        }
+    }
+
+    fn on_cursor_shape(&mut self, image: &CursorImage) {
+        if let Some(conv) = self.converter.as_mut() {
+            if let Err(e) = conv.set_cursor_image(&image.bgra, image.width, image.height) {
+                warn!(error = %e, "cursor image upload failed; cursor not drawn");
             }
         }
     }

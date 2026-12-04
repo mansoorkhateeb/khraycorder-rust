@@ -7,6 +7,8 @@ struct Window {
     acquired: u64,
     accepted: u64,
     mouse_only: u64,
+    flushed: u64,
+    pointer_frames: u64,
     timeouts: u64,
     presented: u64,
     protected_masked: u64,
@@ -23,6 +25,8 @@ impl Default for Window {
             acquired: 0,
             accepted: 0,
             mouse_only: 0,
+            flushed: 0,
+            pointer_frames: 0,
             timeouts: 0,
             presented: 0,
             protected_masked: 0,
@@ -40,6 +44,8 @@ impl Window {
         self.acquired += o.acquired;
         self.accepted += o.accepted;
         self.mouse_only += o.mouse_only;
+        self.flushed += o.flushed;
+        self.pointer_frames += o.pointer_frames;
         self.timeouts += o.timeouts;
         self.presented += o.presented;
         self.protected_masked += o.protected_masked;
@@ -66,6 +72,8 @@ impl Window {
             accepted: self.accepted,
             rate_skipped: self.acquired - self.accepted,
             mouse_only: self.mouse_only,
+            flushed: self.flushed,
+            pointer_frames: self.pointer_frames,
             timeouts: self.timeouts,
             missed: self.presented.saturating_sub(self.acquired),
             protected_masked: self.protected_masked,
@@ -99,6 +107,11 @@ pub struct Report {
     pub rate_skipped: u64,
     /// Pointer-only updates (`AccumulatedFrames == 0`).
     pub mouse_only: u64,
+    /// Frames the cap skipped that were sent at their slot because nothing
+    /// newer came (so the last change before a quiet screen is kept).
+    pub flushed: u64,
+    /// Pointer-only updates sent as frames (cursor drawn, desktop unchanged).
+    pub pointer_frames: u64,
     /// `AcquireNextFrame` timeouts: nothing changed on screen.
     pub timeouts: u64,
     /// Desktop presents folded into a later frame (we woke too late to see them).
@@ -110,9 +123,16 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn accepted_fps(&self) -> f64 {
+    /// Frames handed to the sink: desktop frames that passed the cap,
+    /// pointer-only frames, and skipped frames flushed at their slot.
+    pub fn sent(&self) -> u64 {
+        self.accepted + self.pointer_frames + self.flushed
+    }
+
+    /// Average rate of frames handed to the sink.
+    pub fn sent_fps(&self) -> f64 {
         if self.seconds > 0.0 {
-            self.accepted as f64 / self.seconds
+            self.sent() as f64 / self.seconds
         } else {
             0.0
         }
@@ -146,6 +166,16 @@ impl Stats {
     #[inline]
     pub fn on_mouse_only(&mut self) {
         self.window.mouse_only += 1;
+    }
+
+    #[inline]
+    pub fn on_flush(&mut self) {
+        self.window.flushed += 1;
+    }
+
+    #[inline]
+    pub fn on_pointer_frame(&mut self, accepted: bool) {
+        self.window.pointer_frames += u64::from(accepted);
     }
 
     #[inline]
@@ -231,7 +261,23 @@ mod tests {
                 max: 4_000
             })
         );
-        assert!((r.accepted_fps() - 1.0).abs() < 1e-9);
+        assert!((r.sent_fps() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sent_counts_pointer_and_flushed_frames() {
+        let mut s = Stats::new(FREQ, 0);
+        s.on_frame(&frame(100, 1), true, 200);
+        s.on_frame(&frame(200, 1), false, 300); // skipped...
+        s.on_flush(); // ...then sent at its slot
+        s.on_mouse_only();
+        s.on_pointer_frame(true);
+        s.on_mouse_only();
+        s.on_pointer_frame(false); // capped: not sent
+        let r = s.poll(FREQ).unwrap();
+        assert_eq!((r.accepted, r.flushed, r.pointer_frames), (1, 1, 1));
+        assert_eq!(r.sent(), 3);
+        assert!((r.sent_fps() - 3.0).abs() < 1e-9);
     }
 
     #[test]

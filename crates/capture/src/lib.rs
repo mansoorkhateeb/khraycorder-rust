@@ -6,6 +6,7 @@
 //! - `session` is the capture loop, written against the safe wrappers.
 
 mod backoff;
+pub mod cursor;
 pub mod dxgi;
 mod error;
 pub mod frame;
