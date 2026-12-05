@@ -257,6 +257,7 @@ impl Writer {
             ring.push(track, pts, t, key, &data);
         }
         let ts = self.timescale(track);
+        let mut failed_now = false;
         if let Some(f) = self.file.as_mut() {
             if let Some(offset) = f.clock.admit(track == 0, key, t) {
                 let file_pts = pts - hns_to_timescale(offset, ts);
@@ -268,6 +269,7 @@ impl Writer {
                                 context: "writing the recording",
                                 source: e,
                             });
+                            failed_now = true;
                         }
                     }
                     Some(_) => {}
@@ -277,6 +279,12 @@ impl Writer {
                     None => {}
                 }
             }
+        }
+        // Close it now (disk full, drive gone...): its `done` tells the app at
+        // once, instead of when the user presses Stop.
+        if failed_now {
+            let end = self.last_video_hns;
+            self.close_file(end);
         }
         if track == 0 {
             let _ = self.recycle.send(data);
@@ -299,8 +307,16 @@ impl Writer {
                     source,
                 }),
             (None, None) => {
-                warn!(path = %f.path.display(), "no video reached the file; it is empty");
-                Ok(MuxStats::default())
+                // Stopped before the first keyframe: nothing to keep. Remove
+                // the empty placeholder rather than leave a 0-byte file.
+                warn!(path = %f.path.display(), "no video reached the file; removing it");
+                if std::fs::metadata(&f.path).is_ok_and(|m| m.len() == 0) {
+                    let _ = std::fs::remove_file(&f.path);
+                }
+                Err(EncodeError::Io {
+                    context: "the recording was too short (stopped before the first frame)",
+                    source: std::io::Error::other("nothing recorded"),
+                })
             }
         };
         match &result {

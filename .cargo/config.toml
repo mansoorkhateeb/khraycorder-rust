@@ -1,0 +1,4 @@
+# Release hardening for the Windows build: Control Flow Guard checks indirect
+# calls (cheap; the hot path is GPU work and COM calls).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "control-flow-guard"]

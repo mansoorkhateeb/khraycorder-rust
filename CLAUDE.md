@@ -154,3 +154,11 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - Prefer small, reviewable changes. Explain any deviation from this file and why.
 - When unsure whether something costs performance, measure it. Don't guess.
 - Keep this file up to date when architecture decisions change.
+## Release notes for maintainers (1.0.0, 2026-12-05)
+
+- **Branding:** `assets/brand/logo-source.png` is the user's master logo. Tray icons (`assets/icons/tray-<state>-<size>.png`, states idle/recording/paused/replay, sizes 16-64) and `assets/icons/app.ico` are rendered from it ahead of time (System.Drawing script, not in the repo) and embedded: tray PNGs via `include_bytes!` in `icons.rs`, the `.ico` plus version info via `crates/app/khraycorder.rc` (`embed-resource`, needs the Windows SDK's `rc.exe`). README images are in `docs/images`.
+- **Hardening:** `.cargo/config.toml` enables Control Flow Guard; `build.rs` adds `/DEPENDENTLOADFLAG:0x800` (DLLs from System32 only). Panics write `logs\crash-<time>.txt` synchronously (panic = abort would lose the buffered log).
+- **Files:** automatic names are reserved atomically (`recorder::reserve_path`, `-2`, `-3`… suffixes); a recording stopped before its first keyframe removes its empty file and reports "too short"; a write failure (disk full) closes the file at once and the tray leaves recording mode. Writer threads hand finished-file events to the tray through a queue (`FILE_EVENTS`), never a pointer in a window message.
+- **Config:** an unparseable `config.toml` is copied to `config.toml.bad` before defaults are used.
+- **Preview:** `PreviewDrawer`'s `Drop` presents one black frame, so a stopped preview never leaves the last desktop frame in the window (it would also leak into screenshots).
+- **Release package:** `scripts/release.ps1` builds `dist/khraycorder-<version>-windows-x64.zip` (exe + `scripts/README.txt` + LICENSE if present) and `SHA256SUMS.txt`. It remaps Cargo/rustup/repo paths so the build machine's user folder isn't baked into the exe (it checks). `dist/` is gitignored.

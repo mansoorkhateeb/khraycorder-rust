@@ -432,19 +432,85 @@ pub fn recordings_dir(dir: Option<&Path>) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `<recordings dir>/khraycorder-<time>.mp4`.
+/// `<recordings dir>/khraycorder-<time>.mp4` (see [`reserve_path`]).
 pub fn default_output_path(dir: Option<&Path>) -> Result<PathBuf> {
-    Ok(recordings_dir(dir)?.join(format!("khraycorder-{}.mp4", encode::local_timestamp())))
+    reserve_path(
+        &recordings_dir(dir)?,
+        "khraycorder",
+        &encode::local_timestamp(),
+    )
 }
 
-/// `<recordings dir>/replay-<time>.mp4`.
+/// `<recordings dir>/replay-<time>.mp4` (see [`reserve_path`]).
 pub fn replay_output_path(dir: Option<&Path>) -> Result<PathBuf> {
-    Ok(recordings_dir(dir)?.join(format!("replay-{}.mp4", encode::local_timestamp())))
+    reserve_path(&recordings_dir(dir)?, "replay", &encode::local_timestamp())
+}
+
+/// `<dir>/<prefix>-<stamp>.mp4`, or `-2`, `-3`... when taken. The time
+/// stamp has one-second steps, so two saves in the same second would
+/// otherwise overwrite each other. The name is reserved by creating the
+/// (empty) file atomically; the writer then fills it.
+pub fn reserve_path(dir: &Path, prefix: &str, stamp: &str) -> Result<PathBuf> {
+    for n in 1..=999 {
+        let name = if n == 1 {
+            format!("{prefix}-{stamp}.mp4")
+        } else {
+            format!("{prefix}-{stamp}-{n}.mp4")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+    bail!(
+        "no free file name for {prefix}-{stamp} in {}",
+        dir.display()
+    )
+}
+
+/// Deletes a reserved output file that never got any data (the recording or
+/// save failed before writing).
+pub fn remove_if_empty(path: &Path) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() == 0) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub fn codec(c: config::Codec) -> encode::Codec {
     match c {
         config::Codec::H264 => encode::Codec::H264,
         config::Codec::Hevc => encode::Codec::Hevc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_names_never_collide() {
+        let dir = std::env::temp_dir().join(format!("khraycorder-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = reserve_path(&dir, "replay", "20261205-120000").unwrap();
+        let b = reserve_path(&dir, "replay", "20261205-120000").unwrap();
+        let c = reserve_path(&dir, "replay", "20261205-120000").unwrap();
+        assert!(a.ends_with("replay-20261205-120000.mp4"), "{a:?}");
+        assert!(b.ends_with("replay-20261205-120000-2.mp4"), "{b:?}");
+        assert!(c.ends_with("replay-20261205-120000-3.mp4"), "{c:?}");
+        // A file with data is kept; an empty reservation is removed.
+        std::fs::write(&a, b"data").unwrap();
+        remove_if_empty(&a);
+        remove_if_empty(&b);
+        assert!(a.exists() && !b.exists());
+        // The freed name is reused.
+        let d = reserve_path(&dir, "replay", "20261205-120000").unwrap();
+        assert_eq!(d, b);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

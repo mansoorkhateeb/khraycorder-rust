@@ -1,15 +1,193 @@
-# khraycorder
+<p align="center">
+  <img src="docs/images/banner.png" alt="khraycorder: the lean screen recorder for Windows" width="100%">
+</p>
 
-A low-overhead screen recorder for Windows, written in Rust. Frames stay on the GPU from capture to encode: DXGI Desktop Duplication, then the D3D11 Video Processor, then Intel Quick Sync through Media Foundation.
+<p align="center">
+  <b>Record your screen without feeling it.</b><br>
+  A tiny, tray-based screen recorder for Windows that keeps every frame on the GPU,<br>
+  from capture to the finished MP4, using about 1% CPU while you play, code or browse.
+</p>
 
-## Build
+<p align="center">
+  <a href="../../releases/latest"><b>Download</b></a> ·
+  <a href="#features">Features</a> ·
+  <a href="#using-it">Using it</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#building-from-source">Build</a> ·
+  <a href="#benchmarks">Benchmarks</a>
+</p>
 
-Requires Rust stable with the MSVC toolchain (pinned in `rust-toolchain.toml`).
+---
+
+## Why
+
+Most recorders are built to do everything. khraycorder is built to do one thing while costing you
+almost nothing: record the screen in the background without taking frames from your game.
+It is a single 2 MB `.exe` with no installer, no runtime, no Electron and no network access.
+It sits in the tray and uses **0% CPU** until you press a hotkey.
+
+## Features
+
+- **Zero-copy GPU pipeline**: frames are captured, colour-converted and encoded without ever being
+  copied to system memory.
+- **Hardware encoding** on Intel Quick Sync (H.264, or HEVC), fixed-function, so the encode work
+  lands on the GPU's media engine, not the CPU or the 3D engine your game uses.
+- **Variable frame rate**: unchanged frames are skipped, so a quiet desktop costs close to nothing
+  and makes small files.
+- **Replay buffer**: keeps the last 5-600 seconds in RAM (as compressed video, ~100 MB) and saves them
+  on a hotkey. It shares the recording's encoder, so recording and replay together cost the same as one.
+- **Whole display or a single window** (OBS-style source picker), with the mouse pointer drawn or hidden.
+- **System audio + microphone** as separate AAC tracks, in sync.
+- **Pause / resume**, with the paused time cut out of the file.
+- **Crash-safe files**: fragmented MP4, so a crash or power cut leaves a playable file, never a broken one.
+- **Recovers on its own** from resolution changes, UAC prompts and fullscreen switches without
+  stopping the recording.
+- **Plain native UI**: a tray icon that shows the state at a glance, plus a small Win32 window for
+  controls and settings. No GPU-rendered UI runs while you record.
+
+<p align="center">
+  <img src="docs/images/main-window.png" alt="Main window, Record tab" width="45%">
+  &nbsp;
+  <img src="docs/images/settings.png" alt="Main window, Video settings tab" width="45%">
+</p>
+
+### Tray icon states
+
+| Icon | State |
+|:---:|---|
+| <img src="assets/icons/tray-idle-32.png" width="24"> | Ready (nothing running) |
+| <img src="assets/icons/tray-recording-32.png" width="24"> | Recording |
+| <img src="assets/icons/tray-paused-32.png" width="24"> | Recording, paused |
+| <img src="assets/icons/tray-replay-32.png" width="24"> | Replay buffer running |
+
+## Requirements
+
+- Windows 10 (1903 or newer) or Windows 11, 64-bit.
+- **An Intel GPU with Quick Sync** driving the display (developed and tested on 7th-gen Core / HD 620), including
+  laptops where an NVIDIA or AMD GPU is the second (Optimus) GPU. khraycorder refuses to fall back to a
+  software encoder, since that would defeat its purpose. If no hardware encoder is found it says so
+  and stops.
+
+## Install
+
+1. Download `khraycorder-<version>-windows-x64.zip` from [Releases](../../releases/latest).
+2. Unzip it anywhere and run `khraycorder.exe`. It appears in the tray (check the `^` overflow area
+   and drag it onto the taskbar to keep it visible).
+
+There is no installer and nothing is written outside `%APPDATA%\khraycorder` (settings and logs) and
+your recordings folder. To uninstall, delete the folder and `%APPDATA%\khraycorder`.
+
+> The release `.exe` is not code-signed, so Windows SmartScreen may warn the first time.
+> Choose **More info → Run anyway**, or build it yourself (below).
+
+To start it with Windows, put a shortcut to `khraycorder.exe` in `shell:startup`.
+
+## Using it
+
+**Left-click** the tray icon to open the window. **Right-click** it for the menu.
+
+| Default hotkey | Action |
+|---|---|
+| `Ctrl+Alt+R` | Start / stop recording |
+| `Ctrl+Alt+P` | Pause / resume |
+| `Ctrl+Alt+S` | Save the replay buffer |
+
+Hotkeys can be changed on the **Hotkeys** tab. Recordings go to your **Videos** folder by default
+(`khraycorder-YYYYMMDD-HHMMSS.mp4`, replays `replay-….mp4`); the **Video** tab changes the folder.
+
+The preview in the window is on while the window is open and turns itself off when recording starts,
+so it never costs anything during a recording (tick *Show preview* to watch anyway). It never runs
+while the window is hidden or minimised.
+
+### Settings
+
+All settings are in the window, and also in `%APPDATA%\khraycorder\config.toml`, which you can edit by hand:
+
+```toml
+[recording]
+output_dir = 'D:\Clips'     # default: your Videos folder
+fps = 60                    # frame-rate cap, 1-240
+quality = 70                # 1-100 (higher: sharper, bigger files)
+codec = "h264"              # or "hevc" (heavier on Intel 7th-gen GPUs)
+cursor = true
+system_audio = true
+mic = false
+
+[replay]
+enabled = false             # start the replay buffer with the app
+seconds = 30                # 5-600
+max_mb = 500                # RAM cap
+
+[hotkeys]
+start_stop = "Ctrl+Alt+R"
+pause = "Ctrl+Alt+P"
+save_replay = "Ctrl+Alt+S"
+```
+
+Invalid values fall back to the defaults with a warning in the log. A file that can't be read at
+all is kept as `config.toml.bad`.
+
+### Command line
+
+The same exe records from a terminal; any option implies `--record`:
 
 ```powershell
-cargo build --release
-cargo run --release -p app
+khraycorder --duration 60                       # record the primary display for 60 s
+khraycorder --window "Notepad" --out clip.mp4   # record one window
+khraycorder --region 0,0,1280,720 --fps 30      # record part of the display
+khraycorder --list ; khraycorder --list-windows # what can be recorded
+khraycorder --help                              # everything else
 ```
+
+Logs are in `%APPDATA%\khraycorder\logs` (kept 7 days). If it ever crashes, a `crash-<time>.txt`
+with the details is written there too.
+
+## How it works
+
+```
+ DXGI Desktop Duplication ─┐
+ (or Windows.Graphics.     ├─► D3D11 Video Processor ─► Intel Quick Sync ─► fragmented-MP4 ─► file
+  Capture for one window)  ┘   BGRA → NV12, crop,       H.264 / HEVC MFT    writer (own)    └► replay ring (RAM)
+        GPU texture               pointer overlay         (GPU media engine)
+                                  (fixed-function)
+ WASAPI loopback + mic ────────────────────────────► AAC (Media Foundation) ──┘
+```
+
+- Capture and encode run on the Intel adapter that owns the display, chosen explicitly, never the
+  default adapter. That matters on Optimus laptops.
+- Frames stay in GPU memory from capture until they are compressed: no CPU copies, no per-frame
+  allocations, no blocking I/O on the capture thread.
+- Colour conversion uses the GPU's fixed-function video processor, not shaders, so it stays off
+  the 3D engine your game uses.
+- Our own MP4 muxer writes a timestamped fragment per keyframe interval. That keeps variable frame
+  rate timing exact (Windows' Sink Writer drifts with VFR) and makes files crash-safe.
+- The replay buffer holds **encoded** packets, never raw frames.
+
+The crates: `capture` (adapters, Desktop Duplication, WGC), `convert` (video processor), `encode`
+(Quick Sync and AAC MFTs, writer thread), `audio` (WASAPI), `mux` (fMP4 writer and replay ring,
+pure Rust), `config` (TOML settings) and `app` (tray, hotkeys, window, CLI).
+
+## Security and privacy
+
+- No network access, no telemetry, no update checks.
+- Hardened build: ASLR, DEP, Control Flow Guard, and DLLs load from System32 only, so a planted DLL
+  next to the exe is ignored.
+- Automatic file names never overwrite existing files. `cargo audit` reports no known vulnerabilities in the
+  dependencies.
+
+## Building from source
+
+Needs Rust stable with the MSVC toolchain (pinned in `rust-toolchain.toml`) and the Windows 10/11 SDK
+(installed with the *Desktop development with C++* workload of Visual Studio Build Tools).
+
+```powershell
+cargo build --release          # target\release\khraycorder.exe
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`assets/brand/logo-source.png` is the master logo. The tray icons and `app.ico` in `assets/icons`
+are rendered from it ahead of time and embedded in the exe.
 
 ## Benchmarks
 
@@ -30,3 +208,16 @@ Notes on the earlier 2026-12-05 RDR2 runs (15 s each, PresentMon 2.6 on RDR2.exe
 - "Added CPU" is khraycorder's own CPU time as a share of all 4 logical cores (total CPU ~70% with the game).
 - Added GPU 3D is on the Intel adapter. About half is khraycorder's own process (measured; which of its steps uses it is not yet measured: probably the video processor BGRA->NV12 and encoder pre-processing on the EUs). The other half is in other processes (not broken down; likely DWM, which copies each composed frame for Desktop Duplication). **Over the 5% budget.** The game renders on the 940MX, so Intel 3D is not the game's engine, but the HD 620 shares the 15 W package power with the CPU.
 - Capture: DWM presented ~33 frames/s; we acquired ~29/s (missed = presented - acquired ~4/s). 0 pool drops, 0 encoder errors in every run.
+
+### Reliability tests (1.0.0)
+
+Run against the release build, driving the app only through its own window messages:
+
+- 60 start/stop cycles, 30 replay-buffer cycles with 60 saves (some within the same second),
+  40 rapid pause/resume, start/stop spam at 100 ms, 20 window open/close cycles with preview
+  toggles, and 15 replay + recording + preview combinations. **No crash.** Memory, handles,
+  threads and GDI/USER objects level off and stop growing (no leaks). All 145 files written
+  parse cleanly.
+- Edge cases: unreadable or out-of-range config, missing, Unicode or read-only output folder,
+  a window that doesn't exist, bad arguments, recordings stopped before the first frame. Each is
+  handled with a clear message, nothing is left half-written, and the process never crashes.

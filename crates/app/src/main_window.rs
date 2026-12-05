@@ -40,10 +40,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsIconic, IsWindowVisible, KillTimer,
     PeekMessageW, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowPos, SetWindowTextW, ShowWindow, HMENU, MSG, NONCLIENTMETRICSW, PM_NOREMOVE,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_NOTIFY, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU,
+    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_NOTIFY, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU,
 };
 
 use crate::preview::{Preview, PreviewSource};
@@ -556,7 +556,8 @@ fn create(cfg: &Config, path: Option<PathBuf>, tab: Tab) -> windows::core::Resul
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
-            hIcon: crate::tray::window_icon(),
+            hIcon: crate::tray::window_icon(GetSystemMetrics(SM_CXICON)),
+            hIconSm: crate::tray::window_icon(GetSystemMetrics(SM_CXSMICON)),
             ..Default::default()
         };
         // Fails harmlessly if already registered (second open).

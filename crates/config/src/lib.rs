@@ -228,7 +228,19 @@ impl Config {
     /// Reads `path`. A missing file is not a problem (defaults, no warning).
     pub fn load(path: &Path) -> (Self, Vec<String>) {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_toml(&text),
+            Ok(text) => {
+                let (cfg, mut warnings) = Self::from_toml(&text);
+                // A file we couldn't read is kept as config.toml.bad, so a later
+                // Save (which writes the defaults back) doesn't lose hand edits.
+                if toml::from_str::<Config>(&text).is_err() {
+                    let bad = path.with_extension("toml.bad");
+                    match std::fs::copy(path, &bad) {
+                        Ok(_) => warnings.push(format!("a copy was kept as {}", bad.display())),
+                        Err(e) => warnings.push(format!("could not keep a copy: {e}")),
+                    }
+                }
+                (cfg, warnings)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), Vec::new()),
             Err(e) => (
                 Config::default(),
@@ -429,5 +441,29 @@ mod replay_tests {
         let (c, w) = Config::from_toml("[replay]\nseconds = 2\nmax_mb = 99999\n");
         assert_eq!((c.replay.seconds, c.replay.max_mb), (30, 500));
         assert_eq!(w.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_file_is_kept_as_bad() {
+        let dir = std::env::temp_dir().join(format!("kc-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "not [toml ==").unwrap();
+        let (cfg, warnings) = Config::load(&path);
+        assert_eq!(cfg, Config::default());
+        assert!(
+            warnings.iter().any(|w| w.contains("config.toml.bad")),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.bad")).unwrap(),
+            "not [toml =="
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

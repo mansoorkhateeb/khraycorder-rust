@@ -212,6 +212,39 @@ impl PreviewDrawer {
     }
 }
 
+impl Drop for PreviewDrawer {
+    /// Leaves the box black instead of frozen on the last frame (the
+    /// window keeps showing the last presented picture otherwise). Runs once
+    /// per preview stop, never per frame.
+    fn drop(&mut self) {
+        if self.dead {
+            return;
+        }
+        let (Some(swap), Some(device)) = (self.swap.as_ref(), self.device.as_ref()) else {
+            return;
+        };
+        // SAFETY: valid device and swap chain; the view is created on and
+        // used with the same device, and released before the swap chain.
+        unsafe {
+            let Ok(buffer) = swap.GetBuffer::<ID3D11Texture2D>(0) else {
+                return;
+            };
+            let mut rtv = None;
+            if device
+                .CreateRenderTargetView(&buffer, None, Some(&mut rtv))
+                .is_err()
+            {
+                return;
+            }
+            let (Some(rtv), Ok(ctx)) = (rtv, device.GetImmediateContext()) else {
+                return;
+            };
+            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            let _ = swap.Present(0, DXGI_PRESENT(0));
+        }
+    }
+}
+
 /// The standalone preview's sink: draws every frame (the capture loop caps
 /// them at [`PREVIEW_FPS`]).
 struct PreviewSink {

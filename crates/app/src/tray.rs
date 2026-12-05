@@ -41,12 +41,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    SetMenuDefaultItem, TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MENU_ITEM_FLAGS,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SW_SHOWNORMAL,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION, WNDCLASSEXW,
-    WS_OVERLAPPED,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetMenuDefaultItem, TrackPopupMenu, TranslateMessage, HICON, HMENU,
+    ICONINFO, IMAGE_ICON, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::icons::{self, IconKind};
@@ -561,8 +561,20 @@ impl Tray {
         };
         self.refresh_icon();
         if let Err(e) = rec.stop() {
-            warn!(error = %format!("{e:#}"), "capture ended with an error");
-            self.notify("Recording stopped", &format!("{e:#}"), true);
+            // File errors (too short, disk full...) already reached the user
+            // through the file's own "not saved" notification.
+            let file_error = e.chain().any(|c| {
+                matches!(
+                    c.downcast_ref::<encode::EncodeError>(),
+                    Some(encode::EncodeError::Io { .. })
+                )
+            });
+            if file_error {
+                info!(error = %format!("{e:#}"), "session ended; file error already reported");
+            } else {
+                warn!(error = %format!("{e:#}"), "capture ended with an error");
+                self.notify("Recording stopped", &format!("{e:#}"), true);
+            }
         }
     }
 
@@ -590,10 +602,12 @@ impl Tray {
                     self.notify("Recording not started", &format!("{e:#}"), true);
                 })
                 .is_ok(),
-            None => self.start_session(Some(path)),
+            None => self.start_session(Some(path.clone())),
         };
         if started {
             info!("recording started from the tray");
+        } else {
+            recorder::remove_if_empty(&path);
         }
         self.refresh_icon();
     }
@@ -691,10 +705,15 @@ impl Tray {
             }
         };
         let hwnd = self.hwnd.0 as isize;
+        let requested = path.clone();
         s.save_replay(
             self.cfg.replay.seconds,
             &path,
-            Box::new(move |result| post_file_event(hwnd, FileEvent::from_result(true, result))),
+            Box::new(move |result| {
+                let mut ev = FileEvent::from_result(true, result);
+                ev.requested = Some(requested);
+                post_file_event(hwnd, ev);
+            }),
         );
     }
 
@@ -724,8 +743,16 @@ impl Tray {
                 self.last_saved = Some(path);
             }
             Err(e) => {
+                if let Some(p) = &ev.requested {
+                    recorder::remove_if_empty(p);
+                }
                 warn!(error = %e, "{} not saved", what.to_lowercase());
                 self.notify(&format!("{what} not saved"), &e, true);
+                // A recording that failed while running (disk full...): leave
+                // recording mode instead of showing "recording" for nothing.
+                if !ev.replay && self.recording() {
+                    self.stop_recording();
+                }
             }
         }
     }
@@ -925,6 +952,8 @@ impl Tray {
 /// A finished file, sent from a writer thread to the UI thread.
 struct FileEvent {
     replay: bool,
+    /// The file asked for (removed if a failed save left it empty).
+    requested: Option<PathBuf>,
     /// Path and duration in seconds, or the error.
     result: Result<(PathBuf, f64), String>,
 }
@@ -933,6 +962,7 @@ impl FileEvent {
     fn from_result(replay: bool, r: Result<encode::FileSummary, encode::EncodeError>) -> Self {
         Self {
             replay,
+            requested: None,
             result: r
                 .map(|s| (s.path, s.duration_hns as f64 / 1e7))
                 .map_err(|e| e.to_string()),
@@ -940,23 +970,27 @@ impl FileEvent {
     }
 }
 
-/// Hands `ev` to the tray window (WM_FILE_DONE owns the box).
+/// Finished-file events from writer threads, for the tray window. The
+/// message carries no data: other programs can post messages to our
+/// window too, so it must not carry a pointer.
+static FILE_EVENTS: std::sync::Mutex<Vec<FileEvent>> = std::sync::Mutex::new(Vec::new());
+
+/// Queues `ev` and wakes the tray window (WM_FILE_DONE).
 fn post_file_event(hwnd: isize, ev: FileEvent) {
-    let raw = Box::into_raw(Box::new(ev));
-    // SAFETY: posting is safe from any thread. On success the handler takes
-    // ownership of `raw`; on failure (window gone) it is freed here.
-    unsafe {
-        if PostMessageW(
+    FILE_EVENTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(ev);
+    // SAFETY: posting is safe from any thread; fails harmlessly if the
+    // window is gone.
+    let _ = unsafe {
+        PostMessageW(
             HWND(hwnd as *mut core::ffi::c_void),
             WM_FILE_DONE,
             WPARAM(0),
-            LPARAM(raw as isize),
+            LPARAM(0),
         )
-        .is_err()
-        {
-            drop(Box::from_raw(raw));
-        }
-    }
+    };
 }
 
 /// Shows the menu at the cursor and returns the chosen command (0 = none).
@@ -1027,9 +1061,29 @@ fn open_window(tab: main_window::Tab) {
     }
 }
 
-/// The app icon for the main window (the tray's idle icon).
-pub fn window_icon() -> HICON {
-    with_tray(|t| t.icons.idle).unwrap_or_default()
+/// The app icon (resource 1, `assets/icons/app.ico`) at `size` pixels, for
+/// the main window's title bar and taskbar button. Shared (owned by the
+/// system, never destroyed); falls back to the tray's idle icon.
+pub fn window_icon(size: i32) -> HICON {
+    // SAFETY: loads an icon resource of our own module; LR_SHARED icons stay
+    // valid for the process lifetime.
+    let icon = unsafe {
+        GetModuleHandleW(None).ok().and_then(|m| {
+            LoadImageW(
+                m,
+                PCWSTR(std::ptr::dangling::<u16>()), // MAKEINTRESOURCE(1)
+                IMAGE_ICON,
+                size,
+                size,
+                LR_SHARED,
+            )
+            .ok()
+        })
+    };
+    match icon {
+        Some(h) => HICON(h.0),
+        None => with_tray(|t| t.icons.idle).unwrap_or_default(),
+    }
 }
 
 /// What the main window shows (read once a second while it is visible).
@@ -1288,11 +1342,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             LRESULT(0)
         }
         WM_FILE_DONE => {
-            // SAFETY: posted by post_file_event with a leaked Box<FileEvent>;
-            // ownership comes back here exactly once.
-            let ev = unsafe { Box::from_raw(lparam.0 as *mut FileEvent) };
-            if with_tray(|t| t.on_file_event(*ev)).is_none() {
-                warn!("file event arrived while the tray was busy; notification skipped");
+            // Events stay queued if the tray is busy; the next wake-up
+            // delivers them.
+            let events =
+                std::mem::take(&mut *FILE_EVENTS.lock().unwrap_or_else(|p| p.into_inner()));
+            let mut left = Vec::new();
+            for ev in events {
+                let mut slot = Some(ev);
+                let handled = with_tray(|t| {
+                    if let Some(e) = slot.take() {
+                        t.on_file_event(e);
+                    }
+                });
+                if handled.is_none() {
+                    left.extend(slot);
+                }
+            }
+            if !left.is_empty() {
+                let mut q = FILE_EVENTS.lock().unwrap_or_else(|p| p.into_inner());
+                q.splice(0..0, left);
             }
             LRESULT(0)
         }

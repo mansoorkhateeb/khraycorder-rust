@@ -385,7 +385,13 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
         Some(path) => recorder::Output::Dump(path.clone()),
         None => recorder::Output::Encode {
             path: Some(match &args.out {
-                Some(p) => p.clone(),
+                Some(p) => {
+                    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(dir)
+                            .with_context(|| format!("creating {}", dir.display()))?;
+                    }
+                    p.clone()
+                }
                 None => recorder::default_output_path(cfg.recording.output_dir.as_deref())?,
             }),
             codec: args.codec,
@@ -481,7 +487,35 @@ fn tray_main(
     }
 }
 
+/// panic = "abort": the buffered log writer would lose the message, so a
+/// panic also goes straight to `logsash-<time>.txt` (synchronously),
+/// then to the log. A file being recorded stays playable (fragmented MP4).
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = format!(
+            "khraycorder {} crashed
+{info}
+
+thread: {}
+
+{}
+",
+            env!("CARGO_PKG_VERSION"),
+            std::thread::current().name().unwrap_or("?"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        if let Ok(dir) = log_dir() {
+            let path = dir.join(format!("crash-{}.txt", encode::local_timestamp()));
+            let _ = std::fs::write(path, &text);
+        }
+        tracing::error!(panic = %info, "crashed");
+        default(info);
+    }));
+}
+
 fn main() -> ExitCode {
+    install_panic_hook();
     // Settings first (they supply option defaults); warnings are logged once
     // logging is up.
     let (cfg, cfg_path, mut cfg_warnings) = match config::default_path() {
