@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use capture::topology::OutputSelector;
+use capture::window::WindowInfo;
 use capture::{CaptureConfig, WindowCaptureConfig};
 use tracing::{info, warn};
 use windows::core::{w, HSTRING, PCWSTR};
@@ -41,15 +42,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MENU_ITEM_FLAGS, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
+    SetMenuDefaultItem, TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MENU_ITEM_FLAGS,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SW_SHOWNORMAL,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION, WNDCLASSEXW,
+    WS_OVERLAPPED,
 };
 
 use crate::icons::{self, IconKind};
+use crate::main_window;
 use crate::recorder::{self, Output, Recording, Request, Source};
-use crate::settings;
 use encode::ReplayConfig;
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -62,14 +64,15 @@ const HK_START_STOP: i32 = 1;
 const HK_PAUSE: i32 = 2;
 const HK_SAVE_REPLAY: i32 = 3;
 
-const CMD_START_STOP: u32 = 1;
-const CMD_PAUSE: u32 = 2;
-const CMD_SETTINGS: u32 = 3;
-const CMD_OPEN_FOLDER: u32 = 4;
+pub(crate) const CMD_START_STOP: u32 = 1;
+pub(crate) const CMD_PAUSE: u32 = 2;
+pub(crate) const CMD_SETTINGS: u32 = 3;
+pub(crate) const CMD_OPEN_FOLDER: u32 = 4;
 const CMD_EXIT: u32 = 5;
-const CMD_REPLAY: u32 = 6;
-const CMD_SAVE_REPLAY: u32 = 7;
-const CMD_CURSOR: u32 = 8;
+pub(crate) const CMD_REPLAY: u32 = 6;
+pub(crate) const CMD_SAVE_REPLAY: u32 = 7;
+pub(crate) const CMD_CURSOR: u32 = 8;
+const CMD_OPEN_WINDOW: u32 = 9;
 const CMD_SOURCE_DISPLAY: u32 = 20;
 /// `CMD_SOURCE_WINDOW + i`: the i-th window in the "Record" submenu.
 const CMD_SOURCE_WINDOW: u32 = 100;
@@ -106,7 +109,7 @@ struct Tray {
     last_saved: Option<PathBuf>,
     taskbar_created: u32,
     /// Windows listed in the "Record" submenu the last time it opened.
-    menu_windows: Vec<capture::window::WindowInfo>,
+    menu_windows: Vec<WindowInfo>,
 }
 
 thread_local! {
@@ -185,7 +188,7 @@ pub fn run(cfg: config::Config, cfg_path: Option<PathBuf>) -> Result<()> {
             break;
         }
         // Tab / Enter / Esc in the settings window.
-        if settings::pre_translate(&msg) {
+        if main_window::pre_translate(&msg) {
             continue;
         }
         // SAFETY: msg came from GetMessageW.
@@ -380,6 +383,7 @@ impl Tray {
         d.szTip = wide(&tip);
         // SAFETY: as in add_icon.
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+        main_window::post_refresh();
     }
 
     fn notify(&self, title: &str, text: &str, warning: bool) {
@@ -534,6 +538,8 @@ impl Tray {
                 )
             };
         };
+        // The window's own preview capture must let go of the display first.
+        main_window::release_preview();
         match Recording::start(request, on_end) {
             Ok(rec) => {
                 self.session = Some(rec);
@@ -817,7 +823,9 @@ impl Tray {
         // SAFETY: menu handle we own; strings live for each call.
         unsafe {
             let m = CreatePopupMenu().ok()?;
-            let items: [(u32, _, Option<String>); 11] = [
+            let items: [(u32, _, Option<String>); 13] = [
+                (CMD_OPEN_WINDOW, MF_STRING, Some("Open khraycorder".into())),
+                (0, MF_SEPARATOR, None),
                 (CMD_START_STOP, MF_STRING, Some(start_stop)),
                 (CMD_PAUSE, grey_unless(recording), Some(pause)),
                 (0, MF_SEPARATOR, None),
@@ -853,21 +861,14 @@ impl Tray {
                 let p = h.as_ref().map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr()));
                 let _ = AppendMenuW(m, flags, id as usize, p);
             }
+            let _ = SetMenuDefaultItem(m, CMD_OPEN_WINDOW, 0);
             Some(m)
         }
     }
 
-    /// Records the whole display (`None`) or the window listed at `index` in
-    /// the menu just shown. Saved; applies at once when only the replay
+    /// Records the whole display (`None`) or `window`. Saved; applies at once when only the replay
     /// buffer runs, else from the next recording.
-    fn set_source(&mut self, index: Option<usize>) {
-        let window = match index {
-            Some(i) => match self.menu_windows.get(i) {
-                Some(w) => Some(w.clone()),
-                None => return,
-            },
-            None => None,
-        };
+    fn set_source(&mut self, window: Option<WindowInfo>) {
         self.reload_recording_settings(); // don't overwrite newer edits
         let r = &mut self.cfg.recording;
         match &window {
@@ -1014,27 +1015,106 @@ fn shell_open(target: &Path, select: bool) {
     }
 }
 
-/// Opens the settings window. Hotkeys are unregistered while it is open so
-/// the key boxes can receive them; `settings_closed` re-registers them.
-fn open_settings() {
-    if settings::is_open() {
-        let _ = settings::open(&config::Config::default(), None); // brings it forward
-        return;
-    }
+/// Opens the main window on `tab` (or brings it forward there).
+fn open_window(tab: main_window::Tab) {
     let Some((path, cfg)) = with_tray(|t| (t.cfg_path.clone(), t.cfg.clone())) else {
         return;
     };
-    with_tray(Tray::unregister_hotkeys);
     // Creating the window sends it messages: no tray borrow is held here.
-    if settings::open(&cfg, path.clone()) {
-        return;
+    if !main_window::open(&cfg, path.clone(), tab) {
+        // Fallback: edit the file directly.
+        open_settings_file(&cfg, path);
     }
-    with_tray(Tray::register_hotkeys);
-    // Fallback: edit the file directly.
-    open_settings_file(&cfg, path);
 }
 
-/// Called by the settings window after saving.
+/// The app icon for the main window (the tray's idle icon).
+pub fn window_icon() -> HICON {
+    with_tray(|t| t.icons.idle).unwrap_or_default()
+}
+
+/// What the main window shows (read once a second while it is visible).
+pub struct UiStatus {
+    pub recording: bool,
+    pub paused: bool,
+    pub replay_on: bool,
+    pub replay_seconds: u32,
+    /// Recorded time of the file (pauses left out).
+    pub elapsed: Option<std::time::Duration>,
+    pub file: Option<PathBuf>,
+    /// Frames encoded / dropped since the session started.
+    pub frames: u64,
+    pub dropped: u64,
+    pub key_start_stop: String,
+    pub key_pause: String,
+    pub key_save_replay: String,
+    pub source: config::SourceKind,
+    pub window_exe: String,
+    pub window_title: String,
+    pub cursor: bool,
+}
+
+pub fn ui_status() -> Option<UiStatus> {
+    with_tray(|t| {
+        let (elapsed, file, frames, dropped) = t
+            .session
+            .as_ref()
+            .map_or((None, None, 0, 0), Recording::status);
+        let r = &t.cfg.recording;
+        UiStatus {
+            recording: t.recording(),
+            paused: t.session.as_ref().is_some_and(Recording::is_paused),
+            replay_on: t.replay_on,
+            replay_seconds: t.cfg.replay.seconds,
+            elapsed,
+            file,
+            frames,
+            dropped,
+            key_start_stop: t.keys.start_stop.to_string(),
+            key_pause: t.keys.pause.to_string(),
+            key_save_replay: t.keys.save_replay.to_string(),
+            source: r.source,
+            window_exe: r.window_exe.clone(),
+            window_title: r.window_title.clone(),
+            cursor: r.cursor,
+        }
+    })
+}
+
+/// A tray menu command from the main window's buttons (`CMD_*`).
+pub fn ui_command(cmd: u32) {
+    if let Some(hwnd) = with_tray(|t| t.hwnd) {
+        run_command(hwnd, cmd);
+    }
+}
+
+/// The main window's preview while a session runs (drawn from its frames).
+pub fn ui_set_preview(target: Option<(isize, (u32, u32))>) {
+    with_tray(|t| {
+        if let Some(s) = &t.session {
+            s.set_preview(target);
+        }
+    });
+}
+
+/// The main window's source picker: `None` = whole display.
+pub fn ui_set_source(window: Option<WindowInfo>) {
+    with_tray(|t| t.set_source(window));
+}
+
+/// While the main window's hotkey boxes are shown, the global hotkeys are
+/// released so the boxes can receive those keys.
+pub fn suspend_hotkeys(suspend: bool) {
+    with_tray(|t| {
+        if suspend {
+            t.unregister_hotkeys();
+        } else {
+            t.register_hotkeys();
+            t.refresh_icon(); // the tooltip names the hotkeys
+        }
+    });
+}
+
+/// Called by the main window after saving settings.
 pub fn apply_settings(cfg: config::Config) {
     with_tray(|t| {
         let mut warnings = Vec::new();
@@ -1044,19 +1124,12 @@ pub fn apply_settings(cfg: config::Config) {
             s.set_show_cursor(t.cfg.recording.cursor);
         }
         t.apply_replay_settings();
-    });
-}
-
-/// Called when the settings window is destroyed (saved or cancelled).
-pub fn settings_closed() {
-    with_tray(|t| {
-        t.register_hotkeys();
-        t.refresh_icon(); // the tooltip names the hotkeys
+        t.refresh_icon();
     });
 }
 
 /// Menu text for a window: its title, shortened, and its program.
-fn window_label(title: &str, exe: &str) -> String {
+pub(crate) fn window_label(title: &str, exe: &str) -> String {
     const MAX: usize = 48;
     let mut t: String = title.chars().take(MAX).collect();
     if title.chars().count() > MAX {
@@ -1128,9 +1201,18 @@ fn run_command(hwnd: HWND, cmd: u32) {
             with_tray(|t| t.set_source(None));
         }
         c if (CMD_SOURCE_WINDOW..CMD_SOURCE_WINDOW + MAX_MENU_WINDOWS as u32).contains(&c) => {
-            with_tray(|t| t.set_source(Some((c - CMD_SOURCE_WINDOW) as usize)));
+            with_tray(|t| {
+                if let Some(w) = t
+                    .menu_windows
+                    .get((c - CMD_SOURCE_WINDOW) as usize)
+                    .cloned()
+                {
+                    t.set_source(Some(w));
+                }
+            });
         }
-        CMD_SETTINGS => open_settings(),
+        CMD_SETTINGS => open_window(main_window::Tab::Video),
+        CMD_OPEN_WINDOW => open_window(main_window::Tab::Record),
         CMD_OPEN_FOLDER => open_folder(),
         CMD_EXIT => {
             // SAFETY: our window; WM_DESTROY does the cleanup.
@@ -1146,9 +1228,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             // NOTIFYICON_VERSION_4: the event is the low word of lParam.
             let event = (lparam.0 as u32) & 0xFFFF;
             match event {
-                x if x == WM_CONTEXTMENU || x == NIN_SELECT || x == NIN_SELECT + 1 => {
+                x if x == WM_CONTEXTMENU => {
                     let cmd = show_menu(hwnd);
                     run_command(hwnd, cmd);
+                }
+                // Left click or keyboard select (NIN_KEYSELECT): the window.
+                x if x == NIN_SELECT || x == NIN_SELECT + 1 => {
+                    open_window(main_window::Tab::Record)
                 }
                 NIN_BALLOONUSERCLICK => {
                     if let Some(Some(p)) = with_tray(|t| t.last_saved.clone()) {
@@ -1219,7 +1305,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_DESTROY => {
             // Close settings first, while the tray state is still available.
-            settings::close();
+            main_window::close();
             TRAY.with(|t| {
                 if let Ok(mut g) = t.try_borrow_mut() {
                     if let Some(mut tray) = g.take() {

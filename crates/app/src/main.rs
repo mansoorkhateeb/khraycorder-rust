@@ -4,9 +4,10 @@ mod audio_thread;
 mod debug_dump;
 mod hotkey;
 mod icons;
+mod main_window;
 mod pause;
+mod preview;
 mod recorder;
-mod settings;
 mod sink;
 mod tray;
 

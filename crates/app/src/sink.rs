@@ -15,6 +15,7 @@ use convert::{InputDesc, Region, Rotation, VideoConverter};
 use encode::{AudioStreamConfig, Codec, EncoderSession, Outputs, VideoSettings};
 
 use crate::audio_thread::AudioTargets;
+use crate::preview::{PreviewDrawer, PREVIEW_FPS};
 use crate::recorder::Shared;
 use std::sync::atomic::Ordering;
 use tracing::{info, warn};
@@ -109,6 +110,12 @@ pub struct VideoSink {
     pub errors: u64,
     /// First fatal problem from inside a hot-path callback (reported at exit).
     pub failure: Option<anyhow::Error>,
+    /// The main window's preview, drawn from these frames when asked.
+    preview: Option<PreviewDrawer>,
+    preview_gen: u64,
+    /// Last preview frame or failed attempt (QPC).
+    preview_last: i64,
+    input: Option<InputDesc>,
 }
 
 impl VideoSink {
@@ -137,6 +144,52 @@ impl VideoSink {
             timing: StepTiming::default(),
             errors: 0,
             failure: None,
+            preview: None,
+            preview_gen: 0,
+            preview_last: 0,
+            input: None,
+        }
+    }
+
+    /// The main window's preview, at most [`PREVIEW_FPS`]: one atomic load
+    /// per frame while it is off; a swap chain only while it is on.
+    fn update_preview(&mut self, texture: &ID3D11Texture2D, now: i64) {
+        let gen = self.shared.preview_gen.load(Ordering::Relaxed);
+        if gen != self.preview_gen {
+            self.preview_gen = gen;
+            let target = *self
+                .shared
+                .preview
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(old) = self.preview.take() {
+                // Releases the old swap chain before a new one.
+                tracing::info!(frames = old.frames, "preview from the session off");
+            }
+            self.preview = target.map(|(t, size)| PreviewDrawer::new(t, size));
+            self.preview_last = 0;
+        }
+        let Some(d) = self.preview.as_mut() else {
+            return;
+        };
+        if now - self.preview_last < self.qpc_freq / i64::from(PREVIEW_FPS) {
+            return;
+        }
+        self.preview_last = now;
+        if !d.ready() {
+            let (Some(dev), Some(input)) = (self.device.as_ref(), self.input) else {
+                return;
+            };
+            // The window's standalone preview may still hold it: retried
+            // at the next preview interval.
+            if d.start(dev, input).is_err() {
+                return;
+            }
+            tracing::info!("preview drawn from the session");
+        }
+        d.draw(texture);
+        if d.dead {
+            self.preview = None;
         }
     }
 
@@ -247,7 +300,7 @@ impl VideoSink {
     }
 }
 
-fn rotation(r: CapRotation) -> Rotation {
+pub(crate) fn rotation(r: CapRotation) -> Rotation {
     match r {
         CapRotation::Rotate90 => Rotation::Rotate90,
         CapRotation::Rotate180 => Rotation::Rotate180,
@@ -278,6 +331,12 @@ impl FrameSink for VideoSink {
             }
         }
 
+        self.input = Some(input);
+        if let Some(p) = self.preview.as_mut() {
+            if p.start(device.device(), input).is_err() {
+                self.preview_last = 0; // retried from on_frame
+            }
+        }
         let conv = VideoConverter::new(device.device(), input, self.output_size)?;
         self.output_size = Some(conv.output_size());
         self.converter = Some(conv);
@@ -299,6 +358,7 @@ impl FrameSink for VideoSink {
     }
 
     fn on_frame(&mut self, texture: &ID3D11Texture2D, info: &FrameInfo) {
+        self.update_preview(texture, info.time_qpc);
         let paused = self.paused();
         let Some(conv) = self.converter.as_mut() else {
             return;
@@ -317,6 +377,7 @@ impl FrameSink for VideoSink {
                 let t1 = std::time::Instant::now();
                 self.timing.acquire.add(t1 - t0);
                 let Some(frame) = frame else {
+                    self.shared.dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
                 let cursor = info
@@ -332,6 +393,7 @@ impl FrameSink for VideoSink {
                         self.converted += 1;
                         if self.debug_stage == DebugStage::Full {
                             enc.submit(frame, info.time_qpc, 0);
+                            self.shared.frames.fetch_add(1, Ordering::Relaxed);
                             self.timing.submit.add(t2.elapsed());
                         } // else: dropping the frame returns it to the pool
                     }

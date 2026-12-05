@@ -5,9 +5,10 @@
 //! command line and the tray alike.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use capture::{CaptureConfig, Report, WindowCaptureConfig};
@@ -15,7 +16,7 @@ use encode::{EncodeError, FileDone, FileSummary, OutputControl, ReplayConfig};
 use tracing::info;
 
 use crate::audio_thread::{self, AudioHandle};
-use crate::pause::PauseClock;
+use crate::pause::{FileTimer, PauseClock};
 use crate::sink;
 
 pub enum Source {
@@ -70,6 +71,17 @@ pub struct Shared {
     pub on_file_done: Option<FileCallback>,
     /// Draw the mouse pointer; read by the capture thread every frame.
     pub show_cursor: AtomicBool,
+    /// Recorded time of the current file (UI status).
+    pub timer: Mutex<FileTimer>,
+    /// Frames handed to the encoder, and frames dropped because it was
+    /// behind (UI status; counted by the capture thread).
+    pub frames: AtomicU64,
+    pub dropped: AtomicU64,
+    /// Preview drawn from this session's frames: (window, size in pixels).
+    /// `preview_gen` changes with it, so the capture thread only looks at
+    /// the lock when something changed.
+    pub preview: Mutex<Option<(isize, (u32, u32))>>,
+    pub preview_gen: AtomicU64,
 }
 
 impl Shared {
@@ -77,6 +89,10 @@ impl Shared {
         // A panic elsewhere aborts the process (panic = "abort"), so poison
         // can't be observed in release; in debug, carry on with the data.
         self.outputs.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn timer(&self) -> MutexGuard<'_, FileTimer> {
+        self.timer.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn file_done(&self) -> Option<FileDone> {
@@ -92,6 +108,7 @@ impl Shared {
         o.file.as_ref()?;
         let now = capture::sys::qpc_now();
         let paused = self.pause.toggle();
+        self.timer().set_paused(paused, Instant::now());
         if let Some(c) = &o.control {
             if paused {
                 c.pause_file(now);
@@ -136,7 +153,15 @@ impl Recording {
             }),
             on_file_done: req.on_file_done,
             show_cursor: AtomicBool::new(req.show_cursor),
+            timer: Mutex::new(FileTimer::default()),
+            frames: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            preview: Mutex::new(None),
+            preview_gen: AtomicU64::new(0),
         });
+        if shared.lock().file.is_some() {
+            shared.timer().start(Instant::now());
+        }
 
         // Audio first: the encoder needs the track formats when it starts.
         let mut audio = None;
@@ -231,6 +256,7 @@ impl Recording {
         if self.shared.pause.is_paused() {
             self.shared.pause.toggle();
         }
+        self.shared.timer().start(Instant::now());
         info!(path = %path.display(), "recording started");
         Ok(())
     }
@@ -249,6 +275,7 @@ impl Recording {
         if self.shared.pause.is_paused() {
             self.shared.pause.toggle();
         }
+        self.shared.timer().stop();
     }
 
     /// Returns the new state (true = paused); `None`: no file.
@@ -258,6 +285,29 @@ impl Recording {
 
     pub fn is_paused(&self) -> bool {
         self.shared.pause.is_paused()
+    }
+
+    /// For the UI: (recorded time of the file, file being written, frames
+    /// encoded, frames dropped). Cheap: one short lock each.
+    pub fn status(&self) -> (Option<Duration>, Option<PathBuf>, u64, u64) {
+        let file = self.shared.lock().file.clone();
+        (
+            self.shared.timer().elapsed(Instant::now()),
+            file,
+            self.shared.frames.load(Ordering::Relaxed),
+            self.shared.dropped.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Draws a preview of this session's frames into `target` (a child window
+    /// and its size in pixels), or stops.
+    pub fn set_preview(&self, target: Option<(isize, (u32, u32))>) {
+        *self
+            .shared
+            .preview
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = target;
+        self.shared.preview_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Shows or hides the mouse pointer from the next frame on.

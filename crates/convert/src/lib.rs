@@ -140,6 +140,8 @@ pub struct VideoConverter {
     cursor: Option<CursorTexture>,
     /// Frames whose cursor pass failed (the frame was kept without cursor).
     pub cursor_errors: u64,
+    /// BGRA full-range output (preview) instead of NV12 BT.709 limited.
+    rgb_output: bool,
 }
 
 struct CursorTexture {
@@ -182,6 +184,25 @@ impl VideoConverter {
         device: &ID3D11Device,
         input: InputDesc,
         output_size: Option<(u32, u32)>,
+    ) -> Result<Self, ConvertError> {
+        Self::with_output(device, input, output_size, false)
+    }
+
+    /// Same fixed-function path, but writing BGRA (full-range RGB) scaled to
+    /// `output_size`, letterboxed: for the UI preview (a swap chain buffer).
+    pub fn new_preview(
+        device: &ID3D11Device,
+        input: InputDesc,
+        output_size: (u32, u32),
+    ) -> Result<Self, ConvertError> {
+        Self::with_output(device, input, Some(output_size), true)
+    }
+
+    fn with_output(
+        device: &ID3D11Device,
+        input: InputDesc,
+        output_size: Option<(u32, u32)>,
+        rgb_output: bool,
     ) -> Result<Self, ConvertError> {
         let crop = match input.crop {
             Some(c) => Some(
@@ -230,11 +251,16 @@ impl VideoConverter {
             D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32,
             "BGRA input",
         )?;
+        let (out_format, out_name) = if rgb_output {
+            (DXGI_FORMAT_B8G8R8A8_UNORM, "BGRA output")
+        } else {
+            (DXGI_FORMAT_NV12, "NV12 output")
+        };
         check_format(
             &enumerator,
-            DXGI_FORMAT_NV12,
+            out_format,
             D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32,
-            "NV12 output",
+            out_name,
         )?;
         // SAFETY: valid video device and enumerator.
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
@@ -278,6 +304,7 @@ impl VideoConverter {
             cursor_supported,
             cursor: None,
             cursor_errors: 0,
+            rgb_output,
         };
         converter.configure();
         converter.set_full_rects();
@@ -288,7 +315,12 @@ impl VideoConverter {
             rotation = ?input.rotation,
             max_input_streams = max_streams,
             cursor_supported,
-            "video processor ready (BGRA -> NV12, BT.709 limited range)"
+            "{}",
+            if rgb_output {
+                "video processor ready (BGRA -> BGRA preview)"
+            } else {
+                "video processor ready (BGRA -> NV12, BT.709 limited range)"
+            }
         );
         Ok(converter)
     }
@@ -410,7 +442,14 @@ impl VideoConverter {
         unsafe {
             vc.VideoProcessorSetStreamFrameFormat(vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             vc.VideoProcessorSetStreamColorSpace1(vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            vc.VideoProcessorSetOutputColorSpace1(vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            vc.VideoProcessorSetOutputColorSpace1(
+                vp,
+                if self.rgb_output {
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                } else {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                },
+            );
             // No denoise/edge-enhance/etc.: pure format conversion.
             vc.VideoProcessorSetStreamAutoProcessingMode(vp, 0, BOOL::from(false));
             vc.VideoProcessorSetOutputBackgroundColor(vp, BOOL::from(false), &black);
