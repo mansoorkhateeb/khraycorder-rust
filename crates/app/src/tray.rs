@@ -1104,6 +1104,7 @@ pub fn ui_set_source(window: Option<WindowInfo>) {
 /// While the main window's hotkey boxes are shown, the global hotkeys are
 /// released so the boxes can receive those keys.
 pub fn suspend_hotkeys(suspend: bool) {
+    info!(suspend, "hotkeys paused for the Hotkeys tab");
     with_tray(|t| {
         if suspend {
             t.unregister_hotkeys();

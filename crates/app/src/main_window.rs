@@ -1172,6 +1172,7 @@ fn read_form(hwnd: HWND) -> Form {
 
 /// Shows `tab`'s controls and hides the rest.
 fn select_tab(hwnd: HWND, tab: Tab) {
+    info!(?tab, "tab selected");
     if let Some(t) = child(hwnd, ID_TAB) {
         // SAFETY: our child.
         unsafe { SendMessageW(t, TCM_SETCURSEL, WPARAM(tab.index()), LPARAM(0)) };
