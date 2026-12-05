@@ -117,7 +117,7 @@ panic = "abort"
 
 Work one milestone at a time. Each must build, run and be verified before moving on. Update the checkboxes as you go.
 
-- [ ] 1. Enumerate adapters/outputs; Desktop Duplication on the Intel adapter; log frame timings
+- [x] 1. Enumerate adapters/outputs; Desktop Duplication on the Intel adapter; log frame timings
 - [x] 2. Video Processor BGRA → NV12 on GPU; verify with a single-frame debug dump (`--dump-frame <path>`)
 - [x] 3. Hardware H.264 encode via MF Sink Writer to fragmented MP4 (video only); confirm "Video Encode" engine usage in Task Manager (on HD 620 it shows as "Video Decode", see gotchas)
 - [x] 4. WASAPI loopback + mic audio with A/V sync (beeps exactly 1.00 s apart; AAC round-trip delay 0; ~70 ms audio-after-video in the flash/beep test, likely the test's own SoundPlayer latency)
