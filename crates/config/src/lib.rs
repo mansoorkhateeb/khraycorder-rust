@@ -15,6 +15,18 @@ pub use hotkey::{Hotkey, HotkeyError, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 
 pub const MAX_FPS: u32 = 240;
 
+/// What a recording captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    /// The whole primary display (Desktop Duplication).
+    #[default]
+    Display,
+    /// One window (Windows.Graphics.Capture): `window_exe` / `window_title`.
+    /// Measured: much lighter on DWM than Desktop Duplication for games.
+    Window,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Codec {
@@ -40,6 +52,14 @@ pub struct Recording {
     /// (~50 ms later output). On: one frame in flight, which on HD 620 caps
     /// encoding at ~33 fps.
     pub low_latency: bool,
+    /// Record the whole display or one window.
+    pub source: SourceKind,
+    /// The chosen window's program (`RDR2.exe`), to find it again later.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub window_exe: String,
+    /// The chosen window's title when it was chosen.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub window_title: String,
 }
 
 impl Default for Recording {
@@ -53,6 +73,9 @@ impl Default for Recording {
             system_audio: true,
             mic: false,
             low_latency: false,
+            source: SourceKind::Display,
+            window_exe: String::new(),
+            window_title: String::new(),
         }
     }
 }
@@ -256,6 +279,15 @@ impl Config {
         {
             r.output_dir = None;
         }
+        if r.source == SourceKind::Window
+            && r.window_exe.trim().is_empty()
+            && r.window_title.trim().is_empty()
+        {
+            warnings.push(
+                "recording.source is \"window\" but no window is set; recording the display".into(),
+            );
+            r.source = SourceKind::Display;
+        }
         let dr = Replay::default();
         let rp = &mut self.replay;
         if !(5..=MAX_REPLAY_SECONDS).contains(&rp.seconds) {
@@ -297,6 +329,26 @@ mod tests {
         assert_eq!(c.recording.quality, 70);
         assert!(!c.recording.low_latency, "low latency is off by default");
         assert_eq!(c.hotkeys, Hotkeys::default());
+    }
+
+    #[test]
+    fn window_source_without_a_window_falls_back() {
+        let (c, w) = Config::from_toml(
+            "[recording]
+source = \"window\"
+",
+        );
+        assert_eq!(c.recording.source, SourceKind::Display);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let (c, w) = Config::from_toml(
+            "[recording]
+source = \"window\"
+window_exe = \"RDR2.exe\"
+",
+        );
+        assert_eq!(c.recording.source, SourceKind::Window);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(Config::default().recording.source, SourceKind::Display);
     }
 
     #[test]
@@ -345,6 +397,9 @@ mod tests {
         c.recording.fps = 144;
         c.recording.mic = true;
         c.recording.low_latency = true;
+        c.recording.source = SourceKind::Window;
+        c.recording.window_exe = "RDR2.exe".into();
+        c.recording.window_title = "Red Dead Redemption 2".into();
         c.hotkeys.pause = "Ctrl+Shift+F9".into();
         c.save(&path).unwrap();
         let (back, w) = Config::load(&path);

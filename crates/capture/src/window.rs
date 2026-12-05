@@ -9,6 +9,8 @@ pub struct WindowInfo {
     pub handle: isize,
     pub title: String,
     pub process_id: u32,
+    /// The process's executable file name (`RDR2.exe`); empty if unknown.
+    pub exe: String,
     /// Client-area size in physical pixels (0 when minimised).
     pub width: u32,
     pub height: u32,
@@ -64,6 +66,31 @@ pub fn find_window<'a>(
     }
 }
 
+/// Finds a window saved as (`exe`, `title`) again, e.g. a game restarted
+/// since it was chosen (new handle, maybe a changed title). Same program
+/// first: its window with the same title, else its only or largest window.
+/// Without a program match, an exact title (case-insensitive).
+pub fn find_saved<'a>(windows: &'a [WindowInfo], exe: &str, title: &str) -> Option<&'a WindowInfo> {
+    let same_title = |w: &&WindowInfo| w.title.eq_ignore_ascii_case(title.trim());
+    if !exe.trim().is_empty() {
+        let mut same_exe: Vec<&WindowInfo> = windows
+            .iter()
+            .filter(|w| w.exe.eq_ignore_ascii_case(exe.trim()))
+            .collect();
+        if let Some(w) = same_exe.iter().copied().find(same_title) {
+            return Some(w);
+        }
+        same_exe.sort_by_key(|w| std::cmp::Reverse(u64::from(w.width) * u64::from(w.height)));
+        if let Some(w) = same_exe.first() {
+            return Some(w);
+        }
+    }
+    if title.trim().is_empty() {
+        return None;
+    }
+    windows.iter().find(same_title)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +100,7 @@ mod tests {
             handle,
             title: title.into(),
             process_id: 0,
+            exe: String::new(),
             width: 800,
             height: 600,
             minimized: false,
@@ -105,6 +133,42 @@ mod tests {
             e.contains("Untitled - Notepad") && e.contains("notes.txt - Notepad"),
             "{e}"
         );
+    }
+
+    fn we(handle: isize, title: &str, exe: &str, width: u32) -> WindowInfo {
+        WindowInfo {
+            exe: exe.into(),
+            width,
+            ..w(handle, title)
+        }
+    }
+
+    #[test]
+    fn saved_window_found_by_program_then_title() {
+        let list = vec![
+            we(1, "Red Dead Redemption 2", "RDR2.exe", 1366),
+            we(2, "Launcher", "Launcher.exe", 800),
+            we(3, "Inbox - Mail", "chrome.exe", 1000),
+            we(4, "Docs", "chrome.exe", 1200),
+        ];
+        // Same program, title changed: still found.
+        assert_eq!(
+            find_saved(&list, "rdr2.exe", "Old title").unwrap().handle,
+            1
+        );
+        // Same program, several windows: the same title wins...
+        assert_eq!(
+            find_saved(&list, "chrome.exe", "Inbox - Mail")
+                .unwrap()
+                .handle,
+            3
+        );
+        // ...else the largest.
+        assert_eq!(find_saved(&list, "chrome.exe", "gone").unwrap().handle, 4);
+        // Program unknown or not running: exact title only.
+        assert_eq!(find_saved(&list, "", "launcher").unwrap().handle, 2);
+        assert!(find_saved(&list, "game.exe", "Red Dead").is_none());
+        assert!(find_saved(&list, "", "").is_none());
     }
 
     #[test]

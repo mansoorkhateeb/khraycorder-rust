@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use capture::topology::OutputSelector;
-use capture::CaptureConfig;
+use capture::{CaptureConfig, WindowCaptureConfig};
 use tracing::{info, warn};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
@@ -41,10 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
-    WM_NULL, WM_QUERYENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
+    TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MENU_ITEM_FLAGS, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::icons::{self, IconKind};
@@ -70,6 +70,10 @@ const CMD_EXIT: u32 = 5;
 const CMD_REPLAY: u32 = 6;
 const CMD_SAVE_REPLAY: u32 = 7;
 const CMD_CURSOR: u32 = 8;
+const CMD_SOURCE_DISPLAY: u32 = 20;
+/// `CMD_SOURCE_WINDOW + i`: the i-th window in the "Record" submenu.
+const CMD_SOURCE_WINDOW: u32 = 100;
+const MAX_MENU_WINDOWS: usize = 30;
 
 const ICON_ID: u32 = 1;
 
@@ -101,6 +105,8 @@ struct Tray {
     /// Last saved file, for the "saved" notification's click.
     last_saved: Option<PathBuf>,
     taskbar_created: u32,
+    /// Windows listed in the "Record" submenu the last time it opened.
+    menu_windows: Vec<capture::window::WindowInfo>,
 }
 
 thread_local! {
@@ -159,6 +165,7 @@ pub fn run(cfg: config::Config, cfg_path: Option<PathBuf>) -> Result<()> {
             icons,
             last_saved: None,
             taskbar_created,
+            menu_windows: Vec::new(),
         })
     });
     with_tray(|t| {
@@ -456,20 +463,51 @@ impl Tray {
         ReplayConfig::new(self.cfg.replay.seconds, self.cfg.replay.max_mb)
     }
 
+    /// The capture source for a new session: the chosen window if it is
+    /// open, else the whole primary display.
+    fn chosen_source(&self) -> Source {
+        let r = &self.cfg.recording;
+        if r.source == config::SourceKind::Window {
+            let list = capture::wgc::list_windows();
+            match capture::window::find_saved(&list, &r.window_exe, &r.window_title) {
+                Some(w) => {
+                    info!(title = %w.title, exe = %w.exe, handle = %format_args!("{:#x}", w.handle), "recording window");
+                    return Source::Window(WindowCaptureConfig {
+                        window: w.handle,
+                        fps: r.fps,
+                        // WGC draws the pointer itself; set when capture starts.
+                        cursor: r.cursor,
+                    });
+                }
+                None => {
+                    let name = window_label(&r.window_title, &r.window_exe).replace("&&", "&");
+                    warn!(window = %name, "chosen window is not open; recording the whole display");
+                    self.notify(
+                        "Window not open",
+                        &format!("{name} isn't open, so the whole display is recorded."),
+                        true,
+                    );
+                }
+            }
+        }
+        Source::Display(CaptureConfig {
+            output: OutputSelector::Primary,
+            fps: r.fps,
+            // Always tracked, so the tray can switch drawing on live.
+            cursor: true,
+        })
+    }
+
     /// Starts capture + encoding with the given outputs.
     fn start_session(&mut self, file: Option<PathBuf>) -> bool {
-        let r = &self.cfg.recording;
         let hwnd = self.hwnd.0 as isize;
         let on_file_done: recorder::FileCallback = Arc::new(move |result| {
             post_file_event(hwnd, FileEvent::from_result(false, result));
         });
+        let source = self.chosen_source();
+        let r = &self.cfg.recording;
         let request = Request {
-            source: Source::Display(CaptureConfig {
-                output: OutputSelector::Primary,
-                fps: r.fps,
-                // Always tracked, so the tray can switch drawing on live.
-                cursor: true,
-            }),
+            source,
             output: Output::Encode {
                 path: file,
                 codec: recorder::codec(r.codec),
@@ -686,8 +724,73 @@ impl Tray {
         }
     }
 
-    /// Builds the popup menu (caller destroys it).
-    fn build_menu(&self) -> Option<HMENU> {
+    /// The "Record" submenu, like OBS's source picker: the whole display or
+    /// one of the windows open right now. Lists them only when the menu
+    /// opens (no background work).
+    fn build_source_menu(&mut self) -> Option<(HMENU, String)> {
+        let r = &self.cfg.recording;
+        let own = std::process::id();
+        self.menu_windows = capture::wgc::list_windows()
+            .into_iter()
+            .filter(|w| w.process_id != own && !w.minimized)
+            .take(MAX_MENU_WINDOWS)
+            .collect();
+        let chosen = (r.source == config::SourceKind::Window)
+            .then(|| {
+                capture::window::find_saved(&self.menu_windows, &r.window_exe, &r.window_title)
+            })
+            .flatten()
+            .map(|w| w.handle);
+        let current = match r.source {
+            config::SourceKind::Display => "whole display".to_string(),
+            config::SourceKind::Window => window_label(&r.window_title, &r.window_exe),
+        };
+        let mut items: Vec<(u32, MENU_ITEM_FLAGS, Option<String>)> = vec![(
+            CMD_SOURCE_DISPLAY,
+            if r.source == config::SourceKind::Display {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+            Some("Whole display".into()),
+        )];
+        items.push((0, MF_SEPARATOR, None));
+        if r.source == config::SourceKind::Window && chosen.is_none() {
+            // The chosen window isn't open: show it, greyed, so it's clear
+            // what will happen (display until it is open).
+            items.push((
+                0,
+                MF_STRING | MF_CHECKED | MF_GRAYED,
+                Some(format!("{current} (not open: whole display)")),
+            ));
+        }
+        for (i, w) in self.menu_windows.iter().enumerate() {
+            let flags = if Some(w.handle) == chosen {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            items.push((
+                CMD_SOURCE_WINDOW + i as u32,
+                flags,
+                Some(window_label(&w.title, &w.exe)),
+            ));
+        }
+        // SAFETY: menu handle we own; strings live for each call.
+        unsafe {
+            let m = CreatePopupMenu().ok()?;
+            for (id, flags, text) in items {
+                let h = text.map(|t| HSTRING::from(t.as_str()));
+                let p = h.as_ref().map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr()));
+                let _ = AppendMenuW(m, flags, id as usize, p);
+            }
+            Some((m, format!("Record: {current}")))
+        }
+    }
+
+    /// Builds the popup menu (caller destroys it, submenus included).
+    fn build_menu(&mut self) -> Option<HMENU> {
+        let source_menu = self.build_source_menu();
         let recording = self.recording();
         let start_stop = if recording {
             format!("Stop recording\t{}", self.keys.start_stop)
@@ -739,11 +842,73 @@ impl Tray {
                 (CMD_EXIT, MF_STRING, Some("Exit".into())),
             ];
             for (id, flags, text) in items {
+                // The source submenu sits just above "Show mouse pointer".
+                if id == CMD_CURSOR {
+                    if let Some((sub, label)) = &source_menu {
+                        let h = HSTRING::from(label.as_str());
+                        let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, PCWSTR(h.as_ptr()));
+                    }
+                }
                 let h = text.map(|t| HSTRING::from(t.as_str()));
                 let p = h.as_ref().map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr()));
                 let _ = AppendMenuW(m, flags, id as usize, p);
             }
             Some(m)
+        }
+    }
+
+    /// Records the whole display (`None`) or the window listed at `index` in
+    /// the menu just shown. Saved; applies at once when only the replay
+    /// buffer runs, else from the next recording.
+    fn set_source(&mut self, index: Option<usize>) {
+        let window = match index {
+            Some(i) => match self.menu_windows.get(i) {
+                Some(w) => Some(w.clone()),
+                None => return,
+            },
+            None => None,
+        };
+        self.reload_recording_settings(); // don't overwrite newer edits
+        let r = &mut self.cfg.recording;
+        match &window {
+            Some(w) => {
+                r.source = config::SourceKind::Window;
+                r.window_exe = w.exe.clone();
+                r.window_title = w.title.clone();
+            }
+            None => r.source = config::SourceKind::Display,
+        }
+        if let Some(p) = &self.cfg_path {
+            let (mut c, _) = config::Config::load(p);
+            c.recording.source = self.cfg.recording.source;
+            c.recording.window_exe = self.cfg.recording.window_exe.clone();
+            c.recording.window_title = self.cfg.recording.window_title.clone();
+            if let Err(e) = c.save(p) {
+                warn!(error = %e, "could not save the source setting");
+            }
+        }
+        info!(
+            source = ?self.cfg.recording.source,
+            window = window.as_ref().map_or("", |w| w.title.as_str()),
+            exe = window.as_ref().map_or("", |w| w.exe.as_str()),
+            "recording source chosen from the tray"
+        );
+        match &self.session {
+            None => {}
+            Some(s) if s.has_file() => self.notify(
+                "Source changed",
+                "The new source is used from the next recording.",
+                false,
+            ),
+            // Only the replay buffer runs: restart it on the new source.
+            Some(_) => {
+                self.end_session();
+                if !self.start_session(None) {
+                    self.replay_on = false;
+                    self.register_hotkeys();
+                }
+                self.refresh_icon();
+            }
         }
     }
 
@@ -890,6 +1055,22 @@ pub fn settings_closed() {
     });
 }
 
+/// Menu text for a window: its title, shortened, and its program.
+fn window_label(title: &str, exe: &str) -> String {
+    const MAX: usize = 48;
+    let mut t: String = title.chars().take(MAX).collect();
+    if title.chars().count() > MAX {
+        t.push('…');
+    }
+    if t.is_empty() {
+        t = exe.to_string();
+    } else if !exe.is_empty() {
+        t = format!("{t}  ({exe})");
+    }
+    // '&' marks a menu accelerator: show it literally.
+    t.replace('&', "&&")
+}
+
 fn open_settings_file(cfg: &config::Config, path: Option<PathBuf>) {
     let Some(path) = path else {
         return;
@@ -942,6 +1123,12 @@ fn run_command(hwnd: HWND, cmd: u32) {
         }
         CMD_CURSOR => {
             with_tray(Tray::toggle_cursor);
+        }
+        CMD_SOURCE_DISPLAY => {
+            with_tray(|t| t.set_source(None));
+        }
+        c if (CMD_SOURCE_WINDOW..CMD_SOURCE_WINDOW + MAX_MENU_WINDOWS as u32).contains(&c) => {
+            with_tray(|t| t.set_source(Some((c - CMD_SOURCE_WINDOW) as usize)));
         }
         CMD_SETTINGS => open_settings(),
         CMD_OPEN_FOLDER => open_folder(),
