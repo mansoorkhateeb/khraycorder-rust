@@ -6,6 +6,7 @@ members = ["crates/capture", "crates/convert", "crates/encode", "crates/audio", 
 version = "1.0.0"
 edition = "2021"
 publish = false
+license = "MIT"
 
 [workspace.dependencies]
 capture = { path = "crates/capture" }

@@ -3,6 +3,7 @@ name = "audio"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 thiserror.workspace = true

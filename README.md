@@ -221,3 +221,7 @@ Run against the release build, driving the app only through its own window messa
 - Edge cases: unreadable or out-of-range config, missing, Unicode or read-only output folder,
   a window that doesn't exist, bad arguments, recordings stopped before the first frame. Each is
   handled with a clear message, nothing is left half-written, and the process never crashes.
+
+## License
+
+[MIT](LICENSE).
