@@ -30,6 +30,8 @@ pub enum Output {
         codec: encode::Codec,
         quality: u32,
         fps: u32,
+        /// Encoder low-latency mode (config `recording.low_latency`).
+        low_latency: bool,
     },
     /// `--dump-frame`: convert one frame, write it out, stop.
     Dump(PathBuf),
@@ -46,6 +48,9 @@ pub struct Request {
     pub mic: bool,
     pub replay: Option<ReplayConfig>,
     pub on_file_done: Option<FileCallback>,
+    /// Draw the mouse pointer (changeable while recording; needs the
+    /// capture source's `cursor` on for the pointer to be tracked).
+    pub show_cursor: bool,
 }
 
 /// What the session's outputs should be. The sink applies it when it
@@ -63,6 +68,8 @@ pub struct Shared {
     pub replay_on: AtomicBool,
     pub outputs: Mutex<OutputState>,
     pub on_file_done: Option<FileCallback>,
+    /// Draw the mouse pointer; read by the capture thread every frame.
+    pub show_cursor: AtomicBool,
 }
 
 impl Shared {
@@ -128,6 +135,7 @@ impl Recording {
                 replay: req.replay.filter(|_| encoding),
             }),
             on_file_done: req.on_file_done,
+            show_cursor: AtomicBool::new(req.show_cursor),
         });
 
         // Audio first: the encoder needs the track formats when it starts.
@@ -149,11 +157,13 @@ impl Recording {
                 codec,
                 quality,
                 fps,
+                low_latency,
                 ..
             } => sink::Mode::Record(sink::RecordConfig {
                 codec,
                 quality,
                 fps,
+                low_latency,
                 audio: audio
                     .as_ref()
                     .map(|a| (a.configs.clone(), a.targets.clone())),
@@ -250,6 +260,11 @@ impl Recording {
         self.shared.pause.is_paused()
     }
 
+    /// Shows or hides the mouse pointer from the next frame on.
+    pub fn set_show_cursor(&self, on: bool) {
+        self.shared.show_cursor.store(on, Ordering::Relaxed);
+    }
+
     /// Turns the replay buffer on (or changes its size: it restarts) or off.
     pub fn set_replay(&self, cfg: Option<ReplayConfig>) -> Result<()> {
         let mut o = self.shared.lock();
@@ -332,9 +347,18 @@ fn capture_thread_main(
     };
     // Finalise the file even if capture failed, so what was recorded is kept.
     let finished = sink.finish();
+    let (acq, acq_max) = sink.timing.acquire.avg_max_us();
+    let (conv, conv_max) = sink.timing.convert.avg_max_us();
+    let (sub, sub_max) = sink.timing.submit.avg_max_us();
     info!(
         converted = sink.converted,
         errors = sink.errors,
+        pool_acquire_avg_us = acq,
+        pool_acquire_max_us = acq_max,
+        convert_avg_us = conv,
+        convert_max_us = conv_max,
+        submit_avg_us = sub,
+        submit_max_us = sub_max,
         "video pipeline summary"
     );
     let totals = result.context("capture failed")?;

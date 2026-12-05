@@ -138,6 +138,8 @@ pub struct VideoConverter {
     picture: Region,
     cursor_supported: bool,
     cursor: Option<CursorTexture>,
+    /// Frames whose cursor pass failed (the frame was kept without cursor).
+    pub cursor_errors: u64,
 }
 
 struct CursorTexture {
@@ -275,8 +277,10 @@ impl VideoConverter {
             picture,
             cursor_supported,
             cursor: None,
+            cursor_errors: 0,
         };
         converter.configure();
+        converter.set_full_rects();
         info!(
             input = %format_args!("{}x{}", input.width, input.height),
             output = %format_args!("{output_width}x{output_height}"),
@@ -353,10 +357,9 @@ impl VideoConverter {
         &self.input
     }
 
-    /// One-time processor state. Nothing here is set per frame.
-    fn configure(&self) {
-        let vc = &self.video_context;
-        let vp = &self.processor;
+    /// Stream 0 and output rects for the whole picture (pass 1). The cursor
+    /// pass narrows them and calls this again afterwards.
+    fn set_full_rects(&self) {
         let full_out = RECT {
             left: 0,
             top: 0,
@@ -376,6 +379,22 @@ impl VideoConverter {
             right: (p.x + p.width) as i32,
             bottom: (p.y + p.height) as i32,
         };
+        let vc = &self.video_context;
+        let vp = &self.processor;
+        // SAFETY: valid video context and processor; the rects outlive the
+        // calls. These calls only set state.
+        unsafe {
+            vc.VideoProcessorSetStreamSourceRect(vp, 0, BOOL::from(true), Some(&src));
+            vc.VideoProcessorSetStreamDestRect(vp, 0, BOOL::from(true), Some(&dest));
+            vc.VideoProcessorSetOutputTargetRect(vp, BOOL::from(true), Some(&full_out));
+        }
+    }
+
+    /// One-time processor state. Only the rects change per frame, and only
+    /// while a cursor is drawn.
+    fn configure(&self) {
+        let vc = &self.video_context;
+        let vp = &self.processor;
         let black = D3D11_VIDEO_COLOR {
             Anonymous: D3D11_VIDEO_COLOR_0 {
                 RGBA: D3D11_VIDEO_COLOR_RGBA {
@@ -394,9 +413,6 @@ impl VideoConverter {
             vc.VideoProcessorSetOutputColorSpace1(vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
             // No denoise/edge-enhance/etc.: pure format conversion.
             vc.VideoProcessorSetStreamAutoProcessingMode(vp, 0, BOOL::from(false));
-            vc.VideoProcessorSetStreamSourceRect(vp, 0, BOOL::from(true), Some(&src));
-            vc.VideoProcessorSetStreamDestRect(vp, 0, BOOL::from(true), Some(&dest));
-            vc.VideoProcessorSetOutputTargetRect(vp, BOOL::from(true), Some(&full_out));
             vc.VideoProcessorSetOutputBackgroundColor(vp, BOOL::from(false), &black);
             let rot = rotation(self.input.rotation);
             vc.VideoProcessorSetStreamRotation(
@@ -458,44 +474,66 @@ impl VideoConverter {
         };
         let output_view = self.output_view(dst, dst_subresource)?;
 
-        // Cursor placement: plain arithmetic plus two state calls, no allocation.
-        let cursor_view = match (cursor, &self.cursor) {
+        // Pass 1: the whole picture, a single stream. Intel runs that on the
+        // fixed-function video engine; with the cursor as a second stream
+        // the driver moved the whole Blt to the 3D engine (measured at
+        // 1366x768, 60 fps: 5.7% of Intel 3D, 0% once single-stream).
+        self.blt(&output_view, Some(input_view.clone()), None)?;
+
+        // Pass 2: redraw only the small even-aligned patch under the cursor,
+        // with the cursor blended on top. Plain arithmetic plus a few state
+        // calls; no allocation.
+        let patch = match (cursor, &self.cursor) {
             (Some((x, y)), Some(c)) => {
-                geometry::cursor_rects(x, y, c.width, c.height, self.view, self.picture).map(
+                geometry::cursor_rects(x, y, c.width, c.height, self.view, self.picture).and_then(
                     |(s, d)| {
-                        // SAFETY: valid context/processor; stream 1 exists
-                        // (cursor_supported); rects outlive the calls.
-                        unsafe {
-                            let vc = &self.video_context;
-                            vc.VideoProcessorSetStreamSourceRect(
-                                &self.processor,
-                                1,
-                                BOOL::from(true),
-                                Some(&rect(s)),
-                            );
-                            vc.VideoProcessorSetStreamDestRect(
-                                &self.processor,
-                                1,
-                                BOOL::from(true),
-                                Some(&rect(d)),
-                            );
-                        }
-                        c.view.clone()
+                        geometry::cursor_patch(d, self.view, self.picture)
+                            .map(|(pin, pout)| (s, d, pin, pout, c.view.clone()))
                     },
                 )
             }
             _ => None,
         };
-        let count = if cursor_view.is_some() { 2 } else { 1 };
-        let streams = [stream(Some(input_view)), stream(cursor_view)];
+        if let Some((cur_src, cur_dst, patch_in, patch_out, cursor_view)) = patch {
+            let vc = &self.video_context;
+            let vp = &self.processor;
+            // SAFETY: valid context/processor; stream 1 exists (a cursor is
+            // only kept when cursor_supported); rects outlive the calls.
+            unsafe {
+                vc.VideoProcessorSetStreamSourceRect(vp, 1, BOOL::from(true), Some(&rect(cur_src)));
+                vc.VideoProcessorSetStreamDestRect(vp, 1, BOOL::from(true), Some(&rect(cur_dst)));
+                vc.VideoProcessorSetStreamSourceRect(
+                    vp,
+                    0,
+                    BOOL::from(true),
+                    Some(&rect(patch_in)),
+                );
+                vc.VideoProcessorSetStreamDestRect(vp, 0, BOOL::from(true), Some(&rect(patch_out)));
+                vc.VideoProcessorSetOutputTargetRect(vp, BOOL::from(true), Some(&rect(patch_out)));
+            }
+            let drawn = self.blt(&output_view, Some(input_view), Some(cursor_view));
+            self.set_full_rects();
+            // The frame itself is fine without the cursor: count, don't fail.
+            if drawn.is_err() {
+                self.cursor_errors += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// One `VideoProcessorBlt` with stream 0 and, if given, the cursor.
+    fn blt(
+        &self,
+        output: &ID3D11VideoProcessorOutputView,
+        input: Option<ID3D11VideoProcessorInputView>,
+        cursor: Option<ID3D11VideoProcessorInputView>,
+    ) -> Result<(), ConvertError> {
+        let count = if cursor.is_some() { 2 } else { 1 };
+        let streams = [stream(input), stream(cursor)];
         // SAFETY: valid processor and views; the first `count` streams are enabled.
         let result = unsafe {
-            self.video_context.VideoProcessorBlt(
-                &self.processor,
-                &output_view,
-                0,
-                &streams[..count],
-            )
+            self.video_context
+                .VideoProcessorBlt(&self.processor, output, 0, &streams[..count])
         };
         // Release the references we placed in the ManuallyDrop fields.
         for s in streams {

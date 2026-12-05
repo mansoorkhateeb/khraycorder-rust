@@ -24,6 +24,7 @@ pub struct RecordConfig {
     pub codec: Codec,
     pub quality: u32,
     pub fps: u32,
+    pub low_latency: bool,
     /// AAC tracks to create, and where to send their ports.
     pub audio: Option<(Vec<AudioStreamConfig>, Sender<AudioTargets>)>,
 }
@@ -34,8 +35,61 @@ pub enum Mode {
     Dump(PathBuf),
 }
 
+/// Benchmark aid: `KHRAYCORDER_DEBUG_STAGE=capture|convert` stops each frame
+/// after that stage, to measure what each stage costs. Unset = full pipeline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DebugStage {
+    Full,
+    Capture,
+    Convert,
+}
+
+impl DebugStage {
+    fn from_env() -> Self {
+        let stage = match std::env::var("KHRAYCORDER_DEBUG_STAGE").as_deref() {
+            Ok("capture") => Self::Capture,
+            Ok("convert") => Self::Convert,
+            _ => Self::Full,
+        };
+        if stage != Self::Full {
+            tracing::warn!(?stage, "debug stage set: frames are not encoded");
+        }
+        stage
+    }
+}
+
+/// Sum, count and maximum of one step's duration (no allocation).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Step {
+    total: std::time::Duration,
+    max: std::time::Duration,
+    count: u32,
+}
+
+impl Step {
+    fn add(&mut self, d: std::time::Duration) {
+        self.total += d;
+        self.max = self.max.max(d);
+        self.count += 1;
+    }
+
+    /// (average, maximum) in microseconds.
+    pub fn avg_max_us(&self) -> (u128, u128) {
+        let avg = self.total.as_micros() / u128::from(self.count.max(1));
+        (avg, self.max.as_micros())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepTiming {
+    pub acquire: Step,
+    pub convert: Step,
+    pub submit: Step,
+}
+
 pub struct VideoSink {
     mode: Mode,
+    debug_stage: DebugStage,
     crop: Option<Region>,
     origin_qpc: i64,
     qpc_freq: i64,
@@ -50,6 +104,8 @@ pub struct VideoSink {
     scratch: Option<ID3D11Texture2D>,
     done: bool,
     pub converted: u64,
+    /// Time spent per step of the frame path, for the end-of-run summary.
+    pub timing: StepTiming,
     pub errors: u64,
     /// First fatal problem from inside a hot-path callback (reported at exit).
     pub failure: Option<anyhow::Error>,
@@ -65,6 +121,7 @@ impl VideoSink {
     ) -> Self {
         Self {
             mode,
+            debug_stage: DebugStage::from_env(),
             crop,
             origin_qpc,
             qpc_freq,
@@ -77,6 +134,7 @@ impl VideoSink {
             scratch: None,
             done: false,
             converted: 0,
+            timing: StepTiming::default(),
             errors: 0,
             failure: None,
         }
@@ -132,6 +190,7 @@ impl VideoSink {
             fps: cfg.fps,
             quality: cfg.quality,
             gop_seconds: 2,
+            low_latency: cfg.low_latency,
         };
         // Later segments start their own timeline at zero.
         let origin = if self.segment == 1 {
@@ -249,21 +308,32 @@ impl FrameSink for VideoSink {
                 let Some(enc) = self.encoder.as_mut() else {
                     return;
                 };
-                if paused {
+                if paused || self.debug_stage == DebugStage::Capture {
                     return;
                 }
                 // Pool empty = encoder behind: drop this frame (counted).
-                let Some(frame) = enc.acquire_frame() else {
+                let t0 = std::time::Instant::now();
+                let frame = enc.acquire_frame();
+                let t1 = std::time::Instant::now();
+                self.timing.acquire.add(t1 - t0);
+                let Some(frame) = frame else {
                     return;
                 };
                 let cursor = info
                     .cursor
                     .visible
-                    .then_some((info.cursor.x, info.cursor.y));
-                match conv.convert(texture, &frame.texture, frame.subresource, cursor) {
+                    .then_some((info.cursor.x, info.cursor.y))
+                    .filter(|_| self.shared.show_cursor.load(Ordering::Relaxed));
+                let result = conv.convert(texture, &frame.texture, frame.subresource, cursor);
+                let t2 = std::time::Instant::now();
+                self.timing.convert.add(t2 - t1);
+                match result {
                     Ok(()) => {
                         self.converted += 1;
-                        enc.submit(frame, info.time_qpc, 0);
+                        if self.debug_stage == DebugStage::Full {
+                            enc.submit(frame, info.time_qpc, 0);
+                            self.timing.submit.add(t2.elapsed());
+                        } // else: dropping the frame returns it to the pool
                     }
                     Err(e) => self.note_error(&e),
                 }
@@ -279,7 +349,8 @@ impl FrameSink for VideoSink {
                 let cursor = info
                     .cursor
                     .visible
-                    .then_some((info.cursor.x, info.cursor.y));
+                    .then_some((info.cursor.x, info.cursor.y))
+                    .filter(|_| self.shared.show_cursor.load(Ordering::Relaxed));
                 if let Err(e) = conv.convert(texture, &dst, 0, cursor) {
                     self.note_error(&e);
                     return;
@@ -299,6 +370,10 @@ impl FrameSink for VideoSink {
                 warn!(error = %e, "cursor image upload failed; cursor not drawn");
             }
         }
+    }
+
+    fn draws_cursor(&self) -> bool {
+        self.shared.show_cursor.load(Ordering::Relaxed)
     }
 
     fn paused(&self) -> bool {

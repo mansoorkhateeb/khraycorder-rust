@@ -8,7 +8,8 @@
 //! CLAUDE.md gotchas), and the replay buffer needs the encoded packets.
 //!
 //! Threads:
-//! - capture thread: allocates pool samples, converts into them, submits;
+//! - capture thread: takes ready pool samples, converts into them, submits;
+//! - `sample-pool`: allocates pool samples ahead of the capture thread;
 //! - `encoder`: feeds the asynchronous MFT and collects its output;
 //! - `mft-events`: blocks on the MFT's event queue, forwards events;
 //! - `mp4-writer`: muxes packets and does all file I/O;
@@ -24,15 +25,19 @@ pub mod timing;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tracing::{info, warn};
 use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -147,6 +152,176 @@ pub struct VideoFrame {
     pub subresource: u32,
 }
 
+// SAFETY: the sample and its D3D11 texture are free-threaded (MF samples;
+// the D3D11 device is created thread-safe). Frames move from the pool thread
+// to the capture thread, which joins the MTA.
+unsafe impl Send for VideoFrame {}
+
+impl VideoFrame {
+    /// Another handle to the same pool slot (reference counts only).
+    fn share(&self) -> Self {
+        Self {
+            sample: self.sample.clone(),
+            texture: self.texture.clone(),
+            subresource: self.subresource,
+        }
+    }
+}
+
+/// One pool slot: an NV12 texture the video processor can render into,
+/// wrapped in a sample the encoder accepts. Called at start only.
+fn create_pool_frame(device: &ID3D11Device, s: &VideoSettings) -> Result<VideoFrame, EncodeError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: s.width,
+        Height: s.height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    // SAFETY: valid descriptor and out-pointer; no initial data.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+        .ctx("CreateTexture2D (encoder pool)")?;
+    let texture = texture.ok_or(EncodeError::EncoderUnknown("pool texture"))?;
+    // SAFETY: valid texture; subresource 0 exists. The buffer and sample
+    // keep their own references.
+    let sample = unsafe {
+        let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false)
+            .ctx("MFCreateDXGISurfaceBuffer")?;
+        // DXGI buffers start with a current length of 0, which encoders may
+        // reject. The texture is always full.
+        let len = buffer
+            .cast::<IMF2DBuffer>()
+            .and_then(|b| b.GetContiguousLength());
+        buffer
+            .SetCurrentLength(len.ctx("IMF2DBuffer::GetContiguousLength")?)
+            .ctx("IMFMediaBuffer::SetCurrentLength")?;
+        let sample = MFCreateSample().ctx("MFCreateSample")?;
+        sample.AddBuffer(&buffer).ctx("IMFSample::AddBuffer")?;
+        sample
+    };
+    Ok(VideoFrame {
+        sample,
+        texture,
+        subresource: 0,
+    })
+}
+
+/// True when `sample` has no other reference than the caller's: the encoder
+/// and the capture thread are done with it.
+fn only_reference(sample: &IMFSample) -> bool {
+    let unknown: &windows::core::IUnknown = sample;
+    // SAFETY: AddRef then Release on a live COM object (we hold a reference),
+    // a net change of zero; Release returns the count that remains. Others
+    // can only drop references meanwhile, never gain one: no one else has it.
+    let remaining = unsafe {
+        let vtable = unknown.vtable();
+        (vtable.AddRef)(unknown.as_raw());
+        (vtable.Release)(unknown.as_raw())
+    };
+    remaining == 1
+}
+
+/// What the pool thread saw, for the end-of-recording summary.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PoolStats {
+    /// Frames handed to the capture thread.
+    pub handed_out: u64,
+    /// Times every texture was still with the encoder (the thread waited).
+    pub empty: u64,
+}
+
+/// Our own encoder input pool: `POOL_SIZE` NV12 textures, each wrapped once
+/// in an `IMFSample`, all created up front. A thread keeps `POOL_READY`
+/// empty frames ready, so the capture thread takes one without blocking.
+///
+/// Why not Media Foundation's sample allocator: measured on HD 620, its
+/// `AllocateSample` took a steady ~30 ms per call while the Intel MFT was
+/// encoding (not the device-manager lock: that waited 4 us), which capped
+/// encoding at ~33 fps. A texture is free again once only the pool holds its
+/// sample: the encoder has released it. The encoder reads it through the same
+/// D3D11 device and immediate context as the video processor writes it, so
+/// the driver orders the GPU accesses; no fence is needed.
+struct SamplePool {
+    ready: Option<Receiver<VideoFrame>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<PoolStats>>,
+}
+
+impl SamplePool {
+    fn start(device: &ID3D11Device, s: &VideoSettings) -> Result<Self, EncodeError> {
+        let slots = (0..POOL_SIZE)
+            .map(|_| create_pool_frame(device, s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (tx, rx) = mpsc::sync_channel(POOL_READY);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let slots = Sendable(slots);
+        let thread = std::thread::Builder::new()
+            .name("sample-pool".into())
+            .spawn(move || {
+                com_init_mta();
+                let slots = slots;
+                let mut stats = PoolStats::default();
+                let mut next = 0;
+                while !flag.load(Ordering::Relaxed) {
+                    // Round robin from the slot after the last one handed out.
+                    let free = (0..slots.0.len())
+                        .map(|k| (next + k) % slots.0.len())
+                        .find(|&i| only_reference(&slots.0[i].sample));
+                    let Some(i) = free else {
+                        stats.empty += 1;
+                        std::thread::sleep(POOL_EMPTY_WAIT);
+                        continue;
+                    };
+                    next = i + 1;
+                    // Blocks while POOL_READY frames wait; fails once the
+                    // session drops the receiver.
+                    if tx.send(slots.0[i].share()).is_err() {
+                        break;
+                    }
+                    stats.handed_out += 1;
+                }
+                stats
+            })
+            .map_err(|e| EncodeError::Thread("sample-pool", e.to_string()))?;
+        Ok(Self {
+            ready: Some(rx),
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    #[inline]
+    fn take(&self) -> Option<VideoFrame> {
+        self.ready.as_ref()?.try_recv().ok()
+    }
+
+    /// Stops the thread; ready frames go back to the pool.
+    fn stop(&mut self) -> PoolStats {
+        self.stop.store(true, Ordering::Relaxed);
+        self.ready = None; // unblocks a pending send
+        self.thread
+            .take()
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for SamplePool {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SubmitStats {
     pub submitted: u64,
@@ -161,6 +336,9 @@ pub struct EncoderStats {
     pub keyframes: u64,
     pub forced_keyframes: u64,
     pub errors: u64,
+    /// Time in ProcessInput / ProcessOutput (sum, max).
+    pub input_time: (Duration, Duration),
+    pub output_time: (Duration, Duration),
 }
 
 /// One AAC track, fed with 16-bit interleaved PCM.
@@ -192,11 +370,14 @@ pub(crate) enum EncMsg {
     Finish(Option<i64>),
 }
 
-/// Encoder sample pool. It bounds frames in flight: when the encoder falls
+/// Encoder input pool (see [`SamplePool`]). It bounds frames in flight: when the encoder falls
 /// behind, the pool runs dry and frames are dropped (counted) instead of
 /// queueing up latency and memory.
-const POOL_INITIAL: u32 = 4;
-const POOL_MAX: u32 = 10;
+const POOL_SIZE: usize = 10;
+/// Empty frames kept ready for the capture thread (out of POOL_SIZE).
+const POOL_READY: usize = 2;
+/// Pool thread back-off while the encoder holds every sample.
+const POOL_EMPTY_WAIT: Duration = Duration::from_millis(2);
 /// How long finishing waits for the encoder to drain.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -264,7 +445,7 @@ pub struct Outputs {
 pub struct EncoderSession {
     path: Option<PathBuf>,
     info: EncoderInfo,
-    allocator: IMFVideoSampleAllocatorEx,
+    pool: SamplePool,
     _manager: IMFDXGIDeviceManager,
     enc_tx: Sender<EncMsg>,
     enc_thread: Option<JoinHandle<EncoderStats>>,
@@ -311,13 +492,18 @@ impl EncoderSession {
             rejected = ?info.rejected,
             "video encoder configured"
         );
+        if settings.codec == Codec::Hevc {
+            // Measured on HD 620 (Kaby Lake), 1366x768 at 60 fps: HEVC used
+            // ~21% of the Intel 3D engine vs ~3.4% for H.264.
+            warn!("HEVC on this GPU runs largely on the 3D engine (measured ~6x H.264's 3D load); prefer H.264 while gaming");
+        }
         let aac: Vec<AacEncoder> = audio
             .iter()
             .map(AacEncoder::create)
             .collect::<Result<_, _>>()?;
 
         // --- sample pool ----------------------------------------------------
-        let allocator = create_pool(&manager, &settings)?;
+        let pool = SamplePool::start(device, &settings)?;
 
         // --- outputs + threads ----------------------------------------------
         let Outputs { file, replay } = outputs;
@@ -434,7 +620,7 @@ impl EncoderSession {
         Ok(Self {
             path,
             info,
-            allocator,
+            pool,
             _manager: manager,
             control,
             enc_tx,
@@ -473,35 +659,14 @@ impl EncoderSession {
 
     /// Takes a texture from the encoder's pool. `None` (counted) when the
     /// encoder hasn't released enough frames yet: drop this frame.
+    /// Never blocks.
     #[inline]
     pub fn acquire_frame(&mut self) -> Option<VideoFrame> {
-        // SAFETY: valid allocator.
-        let sample = match unsafe { self.allocator.AllocateSample() } {
-            Ok(s) => s,
-            Err(_) => {
-                self.stats.pool_empty += 1;
-                return None;
-            }
-        };
-        // SAFETY: allocator samples have one IMFDXGIBuffer wrapping a texture.
-        unsafe {
-            let buffer = sample.GetBufferByIndex(0).ok()?;
-            // Pool buffers start with a current length of 0, which encoders
-            // may reject. The texture is always full.
-            if buffer.GetCurrentLength().ok()? == 0 {
-                buffer.SetCurrentLength(buffer.GetMaxLength().ok()?).ok()?;
-            }
-            let dxgi: IMFDXGIBuffer = buffer.cast().ok()?;
-            let mut raw = std::ptr::null_mut();
-            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
-            let texture = ID3D11Texture2D::from_raw(raw);
-            let subresource = dxgi.GetSubresourceIndex().ok()?;
-            Some(VideoFrame {
-                sample,
-                texture,
-                subresource,
-            })
+        let frame = self.pool.take();
+        if frame.is_none() {
+            self.stats.pool_empty += 1;
         }
+        frame
     }
 
     /// Stamps the frame with its present time and hands it to the encoder
@@ -537,6 +702,7 @@ impl EncoderSession {
         let (Some(enc), Some(writer)) = (self.enc_thread.take(), self.writer_thread.take()) else {
             return Ok(MuxStats::default());
         };
+        let pool = self.pool.stop();
         let _ = self.enc_tx.send(EncMsg::Finish(end_hns));
         let enc_stats = enc
             .join()
@@ -549,11 +715,17 @@ impl EncoderSession {
             path = %self.path.as_deref().map_or_else(|| "(none)".into(), |p| p.display().to_string()),
             frames_submitted = self.stats.submitted,
             pool_empty_drops = self.stats.pool_empty,
+            pool_handed_out = pool.handed_out,
+            pool_empty_waits = pool.empty,
             frames_encoded = enc_stats.frames_in,
             video_packets = enc_stats.packets_out,
             keyframes = enc_stats.keyframes,
             forced_keyframes = enc_stats.forced_keyframes,
             encoder_errors = enc_stats.errors,
+            input_avg_us = enc_stats.input_time.0.as_micros() / u128::from(enc_stats.frames_in.max(1)),
+            input_max_us = enc_stats.input_time.1.as_micros(),
+            output_avg_us = enc_stats.output_time.0.as_micros() / u128::from(enc_stats.packets_out.max(1)),
+            output_max_us = enc_stats.output_time.1.as_micros(),
             fragments = mux.fragments,
             samples = mux.samples,
             bytes = mux.bytes,
@@ -573,33 +745,14 @@ impl Drop for EncoderSession {
     }
 }
 
-fn create_pool(
-    manager: &IMFDXGIDeviceManager,
-    s: &VideoSettings,
-) -> Result<IMFVideoSampleAllocatorEx, EncodeError> {
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: valid IID and out-pointer; on success raw is an owned
-    // IMFVideoSampleAllocatorEx reference.
-    let allocator = unsafe {
-        MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)
-            .ctx("MFCreateVideoSampleAllocatorEx")?;
-        IMFVideoSampleAllocatorEx::from_raw(raw)
-    };
-    let attrs = create_attributes(2)?;
-    let nv12 = mft::nv12_type(s)?;
-    // SAFETY: valid objects; constants as keys.
-    unsafe {
-        attrs
-            .SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)
-            .ctx("set MF_SA_D3D11_BINDFLAGS")?;
-        allocator
-            .SetDirectXManager(manager)
-            .ctx("allocator SetDirectXManager")?;
-        allocator
-            .InitializeSampleAllocatorEx(POOL_INITIAL, POOL_MAX, &attrs, &nv12)
-            .ctx("InitializeSampleAllocatorEx")?;
-    }
-    Ok(allocator)
+/// Runs `f`, adding its duration to `acc` (sum, max).
+fn timed<T>(acc: &mut (Duration, Duration), f: impl FnOnce() -> T) -> T {
+    let t0 = std::time::Instant::now();
+    let r = f();
+    let d = t0.elapsed();
+    acc.0 += d;
+    acc.1 = acc.1.max(d);
+    r
 }
 
 fn note_error(stats: &mut EncoderStats, e: &dyn std::fmt::Display) {
@@ -623,7 +776,7 @@ fn encoder_loop(
     let mut stats = EncoderStats::default();
     let mut keys = KeyframeClock::new(key_interval_hns);
     let mut force_from: Option<i64> = None;
-    let mut queue: VecDeque<Sendable<IMFSample>> = VecDeque::with_capacity(POOL_MAX as usize);
+    let mut queue: VecDeque<Sendable<IMFSample>> = VecDeque::with_capacity(POOL_SIZE);
     let mut credits = 0u32;
     let mut params = ParamSets::default();
     let mut config_sent = false;
@@ -649,7 +802,9 @@ fn encoder_loop(
         match msg {
             EncMsg::Frame(s) => queue.push_back(s),
             EncMsg::Event(EncoderEvent::NeedInput) => credits += 1,
-            EncMsg::Event(EncoderEvent::HaveOutput) => match encoder.output() {
+            EncMsg::Event(EncoderEvent::HaveOutput) => match timed(&mut stats.output_time, || {
+                encoder.output()
+            }) {
                 Ok(Some(sample)) => {
                     let packet = mft::with_sample_bytes(&sample, |bytes, meta| {
                         let mut data = recycle.try_recv().unwrap_or_default();
@@ -705,7 +860,7 @@ fn encoder_loop(
             if (due || requested) && encoder.force_keyframe() {
                 stats.forced_keyframes += 1;
             }
-            match encoder.input(&s.0) {
+            match timed(&mut stats.input_time, || encoder.input(&s.0)) {
                 Ok(()) => stats.frames_in += 1,
                 Err(e) => note_error(&mut stats, &e),
             }
@@ -721,13 +876,6 @@ fn encoder_loop(
     encoder.shutdown();
     let _ = writer.send(WriterMsg::Finish(finishing.flatten()));
     stats
-}
-
-pub(crate) fn create_attributes(size: u32) -> Result<IMFAttributes, EncodeError> {
-    let mut attrs = None;
-    // SAFETY: valid out-pointer.
-    unsafe { MFCreateAttributes(&mut attrs, size) }.ctx("MFCreateAttributes")?;
-    attrs.ok_or(EncodeError::EncoderUnknown("attribute store"))
 }
 
 pub(crate) fn get_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {

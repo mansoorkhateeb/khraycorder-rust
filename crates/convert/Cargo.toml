@@ -16,3 +16,7 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ]
+
+[dev-dependencies.windows]
+workspace = true
+features = ["Win32_Graphics_Direct3D"]

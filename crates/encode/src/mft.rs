@@ -196,7 +196,7 @@ impl HwVideoEncoder {
             attrs
                 .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
                 .ctx("unlock async MFT")?;
-            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, u32::from(s.low_latency));
             transform
                 .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
                 .ctx("give encoder the D3D11 device")?;
@@ -452,8 +452,12 @@ fn configure_codec(api: &ICodecAPI, s: &VideoSettings, info: &mut EncoderInfo) {
     );
     set(
         &CODECAPI_AVLowLatencyMode,
-        VARIANT::from(true),
-        "low latency",
+        VARIANT::from(s.low_latency),
+        if s.low_latency {
+            "low latency: on"
+        } else {
+            "low latency: off"
+        },
     );
     set(
         &CODECAPI_AVEncMPVDefaultBPictureCount,

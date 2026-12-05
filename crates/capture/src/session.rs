@@ -28,6 +28,15 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 /// Upper bound on how long one `AcquireNextFrame` blocks, so the stop flag
 /// is seen promptly. Waiting costs no CPU.
 const ACQUIRE_TIMEOUT_MS: u32 = 100;
+/// While frames flow, `AcquireNextFrame` is polled with no wait, sleeping
+/// this long between tries. Waiting inside it holds the D3D11 device lock,
+/// which the encoder (same device) needs for every input. Measured at 60 fps:
+/// waiting made `ProcessInput` take 46 ms and encoded 469 of 1351 frames;
+/// polling: 0.4 ms, all 1342 of 1342.
+const POLL_MS: u64 = 1;
+/// With no new frame for this long, wait inside DXGI again: no wake-ups
+/// while the screen is still, and the encoder has long finished by then.
+const IDLE_WAIT_AFTER_MS: i64 = 500;
 /// Longest single sleep while backing off, for the same reason.
 const STOP_POLL_MS: u64 = 50;
 /// Consecutive failed duplication attempts before rebuilding device + topology.
@@ -69,6 +78,13 @@ pub trait FrameSink {
     /// shows the screen as it is then, stamped no earlier than the resume.
     fn paused(&self) -> bool {
         false
+    }
+
+    /// Polled for pointer-only updates: `false` means the pointer is not
+    /// drawn right now, so its moves don't need a new frame. The pointer is
+    /// still tracked, so drawing can resume at once.
+    fn draws_cursor(&self) -> bool {
+        true
     }
 
     /// Polled once per loop iteration; `true` ends capture cleanly.
@@ -116,6 +132,7 @@ pub fn run<S: FrameSink>(
         shape_raw: Vec::new(),
         shape: CursorImage::default(),
         pending: None,
+        last_frame_qpc: qpc_now(),
         paused: false,
         sink,
     };
@@ -249,6 +266,8 @@ struct Session<'a, S: FrameSink> {
     /// accepted by its due time it is sent then, so the last change before
     /// the screen goes quiet is never lost.
     pending: Option<FrameInfo>,
+    /// When the last frame was acquired: decides polling vs waiting.
+    last_frame_qpc: i64,
     /// The sink was paused at the last tick (frame released, not acquiring).
     paused: bool,
     sink: &'a mut S,
@@ -311,13 +330,26 @@ impl<S: FrameSink> Session<'_, S> {
             }
         }
 
-        match dup.acquire(ACQUIRE_TIMEOUT_MS) {
+        let now = qpc_now();
+        let active = now - self.last_frame_qpc < IDLE_WAIT_AFTER_MS * self.freq / 1_000;
+        if active {
+            // Nothing would be accepted before the next slot: sleep until it.
+            if let Some(earliest) = self.limiter.earliest().filter(|&e| now < e) {
+                let ms =
+                    ((earliest - now) * 1_000 / self.freq.max(1)).clamp(1, STOP_POLL_MS as i64);
+                std::thread::sleep(Duration::from_millis(ms as u64));
+                return Ok(());
+            }
+        }
+        match dup.acquire(if active { 0 } else { ACQUIRE_TIMEOUT_MS }) {
+            Ok(Acquired::Timeout) if active => std::thread::sleep(Duration::from_millis(POLL_MS)),
             Ok(Acquired::Timeout) => {
                 self.stats.on_timeout();
                 self.sink.on_idle(qpc_now());
             }
             Ok(Acquired::Frame(mut f)) => {
                 let acquired_at = qpc_now();
+                self.last_frame_qpc = acquired_at;
                 let mut cursor_changed = false;
                 if self.cfg.cursor {
                     if f.last_mouse_update_qpc != 0 && f.pointer != self.cursor {
@@ -344,7 +376,7 @@ impl<S: FrameSink> Session<'_, S> {
                     self.stats.on_mouse_only();
                     // Pointer-only update: a new frame only if we draw the
                     // pointer and it changed. The desktop image is unchanged.
-                    if cursor_changed {
+                    if cursor_changed && self.sink.draws_cursor() {
                         f.time_qpc = if f.last_mouse_update_qpc != 0 {
                             f.last_mouse_update_qpc
                         } else {

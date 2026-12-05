@@ -46,7 +46,8 @@ OPTIONS:
     --duration <SECS>   Stop after SECS seconds (default: until Ctrl+C)
     --out <PATH>        Output file (default: %USERPROFILE%\\Videos\\khraycorder-<time>.mp4)
     --quality <N>       Encoder quality 1-100 (default: 70)
-    --codec <C>         h264 or hevc (default: h264). Both use Quick Sync
+    --codec <C>         h264 or hevc (default: h264). Both use Quick Sync, but on
+                        HD 620 HEVC loads the 3D engine ~6x more: prefer h264
     --region <X,Y,W,H>  Record only this part of the display (display pixels,
                         rounded down to even numbers)
     --no-cursor         Don't draw the mouse pointer
@@ -389,6 +390,7 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
             codec: args.codec,
             quality: args.quality,
             fps: args.fps,
+            low_latency: cfg.recording.low_latency,
         },
     };
     let request = recorder::Request {
@@ -398,6 +400,7 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
         system_audio: args.system_audio,
         mic: args.mic,
         replay: None,
+        show_cursor: args.cursor,
         on_file_done: None,
     };
 

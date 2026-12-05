@@ -12,6 +12,9 @@ pub struct VideoSettings {
     /// 1–100, for quality-based rate control. Higher = better/larger.
     pub quality: u32,
     pub gop_seconds: u32,
+    /// Quick Sync low-latency mode. Off by default: measured on HD 620 it
+    /// keeps one frame in flight (~30 ms each), capping encoding at ~33 fps.
+    pub low_latency: bool,
 }
 
 impl VideoSettings {
@@ -52,6 +55,7 @@ mod tests {
             fps: 60,
             quality,
             gop_seconds: 2,
+            low_latency: false,
         }
     }
 

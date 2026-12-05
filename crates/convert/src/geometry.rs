@@ -63,6 +63,50 @@ pub fn output_size(
     (even_down(w), even_down(h))
 }
 
+/// The output patch to redraw with the cursor on top: `cursor_dst` (output
+/// pixels, from [`cursor_rects`]) grown to even edges (NV12 chroma is 2x2)
+/// and clipped to `picture`, plus the part of the input (`view`) that maps
+/// onto it. Returns (input rect, output rect). Without scaling the mapping
+/// is exact; with letterboxing it is rounded outward to whole pixels.
+pub fn cursor_patch(cursor_dst: Edges, view: Region, picture: Region) -> Option<(Edges, Edges)> {
+    if picture.width == 0 || picture.height == 0 {
+        return None;
+    }
+    let (px, py) = (i64::from(picture.x), i64::from(picture.y));
+    let (pw, ph) = (i64::from(picture.width), i64::from(picture.height));
+    let even_down = |v: i64| v & !1;
+    let even_up = |v: i64| (v + 1) & !1;
+    let out = (
+        even_down(i64::from(cursor_dst.left)).max(px),
+        even_down(i64::from(cursor_dst.top)).max(py),
+        even_up(i64::from(cursor_dst.right)).min(px + pw),
+        even_up(i64::from(cursor_dst.bottom)).min(py + ph),
+    );
+    if out.2 <= out.0 || out.3 <= out.1 {
+        return None;
+    }
+    let (vx, vy) = (i64::from(view.x), i64::from(view.y));
+    let (vw, vh) = (i64::from(view.width), i64::from(view.height));
+    let floor = |n: i64, d: i64| n.div_euclid(d);
+    let ceil = |n: i64, d: i64| -(-n).div_euclid(d);
+    let input = Edges {
+        left: (vx + floor((out.0 - px) * vw, pw)) as i32,
+        top: (vy + floor((out.1 - py) * vh, ph)) as i32,
+        right: (vx + ceil((out.2 - px) * vw, pw)).min(vx + vw) as i32,
+        bottom: (vy + ceil((out.3 - py) * vh, ph)).min(vy + vh) as i32,
+    };
+    if input.right <= input.left || input.bottom <= input.top {
+        return None;
+    }
+    let output = Edges {
+        left: out.0 as i32,
+        top: out.1 as i32,
+        right: out.2 as i32,
+        bottom: out.3 as i32,
+    };
+    Some((input, output))
+}
+
 /// Largest rect with the source's aspect ratio that fits in the target,
 /// centred, with even edges. Used when the desktop size changes mid-recording
 /// and the encoder size must stay fixed (letterbox/pillarbox).
@@ -271,5 +315,42 @@ mod tests {
         let f = fit_rect(1024, 768, 1366, 768);
         assert_eq!((f.width, f.height), (1024, 768));
         assert_eq!(f.x, 170);
+    }
+
+    #[test]
+    fn cursor_patch_unscaled_is_even_and_exact() {
+        let full = r(0, 0, 1366, 768);
+        // Odd cursor edges grow outward to even ones; input == output.
+        let (i, o) = cursor_patch(e(101, 51, 133, 83), full, full).unwrap();
+        assert_eq!(o, e(100, 50, 134, 84));
+        assert_eq!(i, o);
+    }
+
+    #[test]
+    fn cursor_patch_clipped_to_picture() {
+        let full = r(0, 0, 1366, 768);
+        let (i, o) = cursor_patch(e(1350, 760, 1366, 768), full, full).unwrap();
+        assert_eq!(o, e(1350, 760, 1366, 768));
+        assert_eq!(i, o);
+        assert_eq!(cursor_patch(e(1400, 10, 1420, 20), full, full), None);
+    }
+
+    #[test]
+    fn cursor_patch_maps_through_crop() {
+        // Recording the region (200,100) 640x480 into a 640x480 output.
+        let (i, o) =
+            cursor_patch(e(10, 20, 42, 52), r(200, 100, 640, 480), r(0, 0, 640, 480)).unwrap();
+        assert_eq!(o, e(10, 20, 42, 52));
+        assert_eq!(i, e(210, 120, 242, 152));
+    }
+
+    #[test]
+    fn cursor_patch_letterbox_rounds_outward() {
+        // 1024x768 input pillarboxed at x=170 into 1366x768: scale 1:1 here,
+        // so test a 2x downscale instead: 2732x1536 input into 1366x768.
+        let (i, o) =
+            cursor_patch(e(11, 11, 27, 27), r(0, 0, 2732, 1536), r(0, 0, 1366, 768)).unwrap();
+        assert_eq!(o, e(10, 10, 28, 28));
+        assert_eq!(i, e(20, 20, 56, 56));
     }
 }

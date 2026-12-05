@@ -69,6 +69,7 @@ const CMD_OPEN_FOLDER: u32 = 4;
 const CMD_EXIT: u32 = 5;
 const CMD_REPLAY: u32 = 6;
 const CMD_SAVE_REPLAY: u32 = 7;
+const CMD_CURSOR: u32 = 8;
 
 const ICON_ID: u32 = 1;
 
@@ -466,19 +467,22 @@ impl Tray {
             source: Source::Display(CaptureConfig {
                 output: OutputSelector::Primary,
                 fps: r.fps,
-                cursor: r.cursor,
+                // Always tracked, so the tray can switch drawing on live.
+                cursor: true,
             }),
             output: Output::Encode {
                 path: file,
                 codec: recorder::codec(r.codec),
                 quality: r.quality,
                 fps: r.fps,
+                low_latency: r.low_latency,
             },
             region: None,
             system_audio: r.system_audio,
             mic: r.mic,
             replay: self.replay_on.then(|| self.replay_config()),
             on_file_done: Some(on_file_done),
+            show_cursor: r.cursor,
         };
         let on_end = move || {
             // SAFETY: posting to a window handle is safe from any thread;
@@ -577,6 +581,25 @@ impl Tray {
             info!(paused, "pause toggled from the tray");
             self.refresh_icon();
         }
+    }
+
+    /// Flips "Show mouse pointer": applies to the running recording at once
+    /// and is saved, like the settings window's checkbox.
+    fn toggle_cursor(&mut self) {
+        self.reload_recording_settings(); // don't overwrite newer edits
+        let on = !self.cfg.recording.cursor;
+        self.cfg.recording.cursor = on;
+        if let Some(s) = &self.session {
+            s.set_show_cursor(on);
+        }
+        if let Some(p) = &self.cfg_path {
+            let (mut c, _) = config::Config::load(p);
+            c.recording.cursor = on;
+            if let Err(e) = c.save(p) {
+                warn!(error = %e, "could not save the pointer setting");
+            }
+        }
+        info!(show_cursor = on, "mouse pointer toggled from the tray");
     }
 
     fn set_replay_on(&mut self, on: bool) {
@@ -683,10 +706,15 @@ impl Tray {
         } else {
             MF_STRING
         };
+        let cursor_flags = if self.cfg.recording.cursor {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
         // SAFETY: menu handle we own; strings live for each call.
         unsafe {
             let m = CreatePopupMenu().ok()?;
-            let items: [(u32, _, Option<String>); 10] = [
+            let items: [(u32, _, Option<String>); 11] = [
                 (CMD_START_STOP, MF_STRING, Some(start_stop)),
                 (CMD_PAUSE, grey_unless(recording), Some(pause)),
                 (0, MF_SEPARATOR, None),
@@ -700,6 +728,7 @@ impl Tray {
                     )),
                 ),
                 (0, MF_SEPARATOR, None),
+                (CMD_CURSOR, cursor_flags, Some("Show mouse pointer".into())),
                 (CMD_SETTINGS, MF_STRING, Some("Settings…".into())),
                 (
                     CMD_OPEN_FOLDER,
@@ -846,6 +875,9 @@ pub fn apply_settings(cfg: config::Config) {
         let mut warnings = Vec::new();
         t.keys = cfg.hotkeys.parsed(&mut warnings);
         t.cfg = cfg;
+        if let Some(s) = &t.session {
+            s.set_show_cursor(t.cfg.recording.cursor);
+        }
         t.apply_replay_settings();
     });
 }
@@ -907,6 +939,9 @@ fn run_command(hwnd: HWND, cmd: u32) {
         }
         CMD_SAVE_REPLAY => {
             with_tray(Tray::save_replay);
+        }
+        CMD_CURSOR => {
+            with_tray(Tray::toggle_cursor);
         }
         CMD_SETTINGS => open_settings(),
         CMD_OPEN_FOLDER => open_folder(),

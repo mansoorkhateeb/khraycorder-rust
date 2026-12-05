@@ -36,6 +36,10 @@ pub struct Recording {
     pub cursor: bool,
     pub system_audio: bool,
     pub mic: bool,
+    /// Quick Sync low-latency mode. Off: the encoder pipelines a few frames
+    /// (~50 ms later output). On: one frame in flight, which on HD 620 caps
+    /// encoding at ~33 fps.
+    pub low_latency: bool,
 }
 
 impl Default for Recording {
@@ -48,6 +52,7 @@ impl Default for Recording {
             cursor: true,
             system_audio: true,
             mic: false,
+            low_latency: false,
         }
     }
 }
@@ -290,6 +295,7 @@ mod tests {
         assert_eq!(c.recording.fps, 30);
         assert_eq!(c.recording.codec, Codec::Hevc);
         assert_eq!(c.recording.quality, 70);
+        assert!(!c.recording.low_latency, "low latency is off by default");
         assert_eq!(c.hotkeys, Hotkeys::default());
     }
 
@@ -338,6 +344,7 @@ mod tests {
         c.recording.output_dir = Some(PathBuf::from(r"D:\Clips"));
         c.recording.fps = 144;
         c.recording.mic = true;
+        c.recording.low_latency = true;
         c.hotkeys.pause = "Ctrl+Shift+F9".into();
         c.save(&path).unwrap();
         let (back, w) = Config::load(&path);
