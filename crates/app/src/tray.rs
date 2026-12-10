@@ -765,7 +765,9 @@ impl Tray {
         let own = std::process::id();
         self.menu_windows = capture::wgc::list_windows()
             .into_iter()
-            .filter(|w| w.process_id != own && !w.minimized)
+            // Minimised windows too: a fullscreen game minimises itself when
+            // you alt-tab to this menu. Capture starts when it is restored.
+            .filter(|w| w.process_id != own)
             .take(MAX_MENU_WINDOWS)
             .collect();
         let chosen = (r.source == config::SourceKind::Window)
@@ -803,11 +805,7 @@ impl Tray {
             } else {
                 MF_STRING
             };
-            items.push((
-                CMD_SOURCE_WINDOW + i as u32,
-                flags,
-                Some(window_label(&w.title, &w.exe)),
-            ));
+            items.push((CMD_SOURCE_WINDOW + i as u32, flags, Some(list_label(w))));
         }
         // SAFETY: menu handle we own; strings live for each call.
         unsafe {
@@ -1183,9 +1181,20 @@ pub fn apply_settings(cfg: config::Config) {
     });
 }
 
+/// A picker entry for an open window: its label, marked when minimised.
+pub(crate) fn list_label(w: &capture::window::WindowInfo) -> String {
+    let label = window_label(&w.title, &w.exe);
+    if w.minimized {
+        format!("{label}  [minimised]")
+    } else {
+        label
+    }
+}
+
 /// Menu text for a window: its title, shortened, and its program.
 pub(crate) fn window_label(title: &str, exe: &str) -> String {
     const MAX: usize = 48;
+    let title = title.trim();
     let mut t: String = title.chars().take(MAX).collect();
     if title.chars().count() > MAX {
         t.push('…');

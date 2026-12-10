@@ -46,7 +46,7 @@ pub fn find_window<'a>(
     if q.is_empty() {
         return Err(CaptureError::WindowNotFound(query.to_string()));
     }
-    if let Some(w) = windows.iter().find(|w| w.title.to_lowercase() == q) {
+    if let Some(w) = windows.iter().find(|w| w.title.trim().to_lowercase() == q) {
         return Ok(w);
     }
     let mut hits = windows
@@ -71,7 +71,10 @@ pub fn find_window<'a>(
 /// first: its window with the same title, else its only or largest window.
 /// Without a program match, an exact title (case-insensitive).
 pub fn find_saved<'a>(windows: &'a [WindowInfo], exe: &str, title: &str) -> Option<&'a WindowInfo> {
-    let same_title = |w: &&WindowInfo| w.title.eq_ignore_ascii_case(title.trim());
+    // Trim both sides: some games pad their titles ("VALORANT  "), and the
+    // saved title may have been trimmed.
+    let title = title.trim();
+    let same_title = |w: &&WindowInfo| w.title.trim().eq_ignore_ascii_case(title);
     if !exe.trim().is_empty() {
         let mut same_exe: Vec<&WindowInfo> = windows
             .iter()
@@ -85,7 +88,7 @@ pub fn find_saved<'a>(windows: &'a [WindowInfo], exe: &str, title: &str) -> Opti
             return Some(w);
         }
     }
-    if title.trim().is_empty() {
+    if title.is_empty() {
         return None;
     }
     windows.iter().find(same_title)
@@ -169,6 +172,19 @@ mod tests {
         assert_eq!(find_saved(&list, "", "launcher").unwrap().handle, 2);
         assert!(find_saved(&list, "game.exe", "Red Dead").is_none());
         assert!(find_saved(&list, "", "").is_none());
+    }
+
+    #[test]
+    fn padded_title_found_when_program_unknown() {
+        // Valorant's window title has trailing spaces, and its exe name may
+        // be unreadable (anti-cheat), so only the title is left to match.
+        let list = vec![
+            we(1, "Discord", "Discord.exe", 900),
+            we(2, "VALORANT  ", "", 1366),
+        ];
+        assert_eq!(find_saved(&list, "", "VALORANT").unwrap().handle, 2);
+        assert_eq!(find_saved(&list, "", "VALORANT  ").unwrap().handle, 2);
+        assert_eq!(find_window(&list, "valorant").unwrap().handle, 2);
     }
 
     #[test]

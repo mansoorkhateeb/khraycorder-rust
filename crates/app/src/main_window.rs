@@ -1216,7 +1216,9 @@ impl Ui {
         let own = std::process::id();
         let windows: Vec<WindowInfo> = capture::wgc::list_windows()
             .into_iter()
-            .filter(|w| w.process_id != own && !w.minimized)
+            // Minimised windows too: a fullscreen game minimises itself when
+            // you alt-tab to this window. Capture starts when it is restored.
+            .filter(|w| w.process_id != own)
             .collect();
         let chosen = (st.source == SourceKind::Window)
             .then(|| capture::window::find_saved(&windows, &st.window_exe, &st.window_title))
@@ -1237,7 +1239,7 @@ impl Ui {
             if Some(w.handle) == chosen {
                 sel = self.sources.len();
             }
-            labels.push(tray::window_label(&w.title, &w.exe).replace("&&", "&"));
+            labels.push(tray::list_label(&w).replace("&&", "&"));
             self.sources.push(Some(w));
         }
         self.preview_source = chosen.map_or(PreviewSource::Display, PreviewSource::Window);
