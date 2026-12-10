@@ -2,7 +2,7 @@
 //! MP4 written by `mux::mp4` and reports the video track's frame durations
 //! (gaps between consecutive frames), plus any break between fragments.
 //!
-//!     cargo run --release -p mux --example frame_gaps -- rec.mp4 [fps]
+//!     cargo run --release -p mux --example frame_gaps -- rec.mp4 [fps] [list_ms]
 //!
 //! With variable frame rate a long gap is normal when the screen didn't
 //! change; on a constantly changing screen every gap should be ~1/fps.
@@ -51,6 +51,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let fps: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(60.0);
+    // Optional: list every gap longer than this many ms (default: first 15 over 1.5 frames).
+    let list_ms: Option<f64> = args.next().and_then(|s| s.parse().ok());
     let d = match std::fs::read(&path) {
         Ok(d) => d,
         Err(e) => {
@@ -135,7 +137,11 @@ fn main() -> ExitCode {
         let mut t = 0.0;
         let mut shown = 0;
         for &g in gaps {
-            if ms(g) > frame_ms * 1.5 && shown < 15 {
+            let hit = match list_ms {
+                Some(min) => ms(g) > min,
+                None => ms(g) > frame_ms * 1.5 && shown < 15,
+            };
+            if hit {
                 println!("  at {:7.3} s: {:.1} ms", t / 1000.0, ms(g));
                 shown += 1;
             }

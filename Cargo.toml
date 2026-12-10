@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/capture", "crates/convert", "crates/encode", "crates/audio", "crates/config", "crates/mux", "crates/app"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 publish = false
 license = "MIT"

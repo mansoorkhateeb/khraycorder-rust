@@ -18,7 +18,9 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
@@ -148,6 +150,30 @@ fn exe_name(pid: u32) -> Option<String> {
 pub fn window_exists(handle: isize) -> bool {
     // SAFETY: IsWindow accepts any value.
     unsafe { IsWindow(hwnd(handle)) }.as_bool()
+}
+
+/// The window's on-screen size in physical pixels (DWM frame bounds, the
+/// area Windows.Graphics.Capture delivers), or `None` while it is minimised.
+pub fn window_visible_size(handle: isize) -> Option<(u32, u32)> {
+    // SAFETY: IsIconic accepts any value.
+    if unsafe { IsIconic(hwnd(handle)) }.as_bool() {
+        return None;
+    }
+    let mut r = RECT::default();
+    // SAFETY: `r` is a RECT and the size passed is its size, as
+    // DWMWA_EXTENDED_FRAME_BOUNDS requires.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd(handle),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut r as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .ok()?;
+    let w = u32::try_from(r.right - r.left).ok()?;
+    let h = u32::try_from(r.bottom - r.top).ok()?;
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// GDI device name (`\\.\DISPLAY1`) of the monitor showing most of the window.
@@ -298,42 +324,55 @@ impl WindowCapture {
     /// Waits up to `timeout_ms` for a frame and holds the newest one (older
     /// queued frames are returned to the pool). The previously held frame is
     /// released only when a newer one is taken.
+    ///
+    /// The pool is also checked every `POLL_MS` without waiting for the
+    /// signal: `FrameArrived` runs on a normal-priority system thread, and
+    /// with a game using every core it fired up to 2.2 s late (measured
+    /// 2026-12-09, Valorant). This thread has the MMCSS boost; that one doesn't.
     pub(crate) fn next(&mut self, timeout_ms: u64) -> windows::core::Result<WgcNext> {
-        {
-            let Ok(guard) = self.signal.state.lock() else {
-                return Ok(WgcNext::Timeout);
-            };
-            let Ok((mut st, _)) =
-                self.signal
+        const POLL_MS: u64 = 4;
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let frame = loop {
+            {
+                let Ok(guard) = self.signal.state.lock() else {
+                    return Ok(WgcNext::Timeout);
+                };
+                let wait = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_millis(POLL_MS));
+                let Ok((mut st, _)) = self
+                    .signal
                     .cv
-                    .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |s| {
-                        !s.frame && !s.closed
-                    })
-            else {
-                return Ok(WgcNext::Timeout);
-            };
-            if st.closed {
-                return Ok(WgcNext::Closed);
-            }
-            // Cleared before draining, so a frame arriving mid-drain re-signals.
-            st.frame = false;
-        }
-
-        let mut newest: Option<Direct3D11CaptureFrame> = None;
-        loop {
-            match self.pool.TryGetNextFrame() {
-                Ok(f) => {
-                    if let Some(old) = newest.replace(f) {
-                        let _ = old.Close();
-                    }
+                    .wait_timeout_while(guard, wait, |s| !s.frame && !s.closed)
+                else {
+                    return Ok(WgcNext::Timeout);
+                };
+                if st.closed {
+                    return Ok(WgcNext::Closed);
                 }
-                // Null result (nothing queued) maps to an empty error.
-                Err(e) if e.code().is_ok() => break,
-                Err(e) => return Err(e),
+                // Cleared before draining, so a frame arriving mid-drain re-signals.
+                st.frame = false;
             }
-        }
-        let Some(frame) = newest else {
-            return Ok(WgcNext::Timeout);
+
+            let mut newest: Option<Direct3D11CaptureFrame> = None;
+            loop {
+                match self.pool.TryGetNextFrame() {
+                    Ok(f) => {
+                        if let Some(old) = newest.replace(f) {
+                            let _ = old.Close();
+                        }
+                    }
+                    // Null result (nothing queued) maps to an empty error.
+                    Err(e) if e.code().is_ok() => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(f) = newest {
+                break f;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(WgcNext::Timeout);
+            }
         };
 
         let time_hns = frame.SystemRelativeTime()?.Duration;

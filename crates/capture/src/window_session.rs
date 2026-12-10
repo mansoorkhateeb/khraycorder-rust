@@ -55,6 +55,7 @@ pub fn run_window<S: FrameSink>(
         limiter: FrameLimiter::new(cfg.fps, freq),
         stats: Stats::new(freq, qpc_now()),
         size: None,
+        stale_skips: 0,
         pending: None,
         held: None,
         paused: false,
@@ -116,6 +117,8 @@ struct Loop<'a, S: FrameSink> {
     stats: Stats,
     /// Input size last given to the sink (even-aligned).
     size: Option<(u32, u32)>,
+    /// Frames dropped in a row because their size looked stale (see `size_ok`).
+    stale_skips: u32,
     /// A frame the cap skipped, still held; sent at its slot if nothing newer comes.
     pending: Option<FrameInfo>,
     /// Sizes of the frame `capture` holds.
@@ -143,7 +146,14 @@ impl<S: FrameSink> Loop<'_, S> {
             // Resumed: show the window as it is now, stamped now.
             self.limiter.reset();
             if let (Some(tex), Some(w)) = (cap.texture(), self.held) {
-                if !ensure_size(&mut self.size, &w, &self.device, self.sink)? {
+                if !ensure_size(
+                    &mut self.size,
+                    &mut self.stale_skips,
+                    self.cfg.window,
+                    &w,
+                    &self.device,
+                    self.sink,
+                )? {
                     return Ok(true);
                 }
                 let now = qpc_now();
@@ -192,7 +202,14 @@ impl<S: FrameSink> Loop<'_, S> {
                 if self.paused {
                     return Ok(true);
                 }
-                if !ensure_size(&mut self.size, &w, &self.device, self.sink)? {
+                if !ensure_size(
+                    &mut self.size,
+                    &mut self.stale_skips,
+                    self.cfg.window,
+                    &w,
+                    &self.device,
+                    self.sink,
+                )? {
                     return Ok(true); // minimised / zero-sized: nothing to show
                 }
                 // SystemRelativeTime is DWM's target present time and can be
@@ -249,6 +266,8 @@ impl<S: FrameSink> Loop<'_, S> {
 /// Tells the sink when the window's size changes. `false`: nothing to show.
 fn ensure_size<S: FrameSink>(
     current: &mut Option<(u32, u32)>,
+    stale_skips: &mut u32,
+    window: isize,
     w: &WgcFrame,
     device: &D3dDevice,
     sink: &mut S,
@@ -257,6 +276,13 @@ fn ensure_size<S: FrameSink>(
         return Ok(false);
     };
     if *current != Some(size) {
+        // Only on a size change, so the window lookup isn't per frame.
+        let visible = wgc::window_visible_size(window);
+        if !size_ok(size, visible, current.is_none(), *stale_skips) {
+            *stale_skips = stale_skips.saturating_add(1);
+            return Ok(false);
+        }
+        *stale_skips = 0;
         *current = Some(size);
         let desc = DuplicationDesc {
             width: size.0,
@@ -271,6 +297,27 @@ fn ensure_size<S: FrameSink>(
         sink.on_start(device, &desc).map_err(CaptureError::Sink)?;
     }
     Ok(true)
+}
+
+/// Whether a frame of size `frame` may become the size the sink works at.
+/// `visible`: the window's on-screen size now, `None` while minimised.
+///
+/// A minimised window delivers tiny frames (~160x28), and right after a
+/// restore WGC can still hand over one from before it. The first size fixes
+/// the recording's output size (later sizes are scaled into it), so such a
+/// frame must not set it: on 2026-12-09 a game minimised at start was
+/// recorded at 160x28. A first frame that doesn't match the window's size is
+/// skipped, but only for a while, in case WGC and DWM measure differently.
+fn size_ok(frame: (u32, u32), visible: Option<(u32, u32)>, first: bool, stale_skips: u32) -> bool {
+    const TOLERANCE: u32 = 16;
+    const MAX_STALE_SKIPS: u32 = 60;
+    let Some(v) = visible else {
+        return false; // minimised: keep the last frame
+    };
+    if !first || stale_skips >= MAX_STALE_SKIPS {
+        return true;
+    }
+    frame.0.abs_diff(v.0) <= TOLERANCE && frame.1.abs_diff(v.1) <= TOLERANCE
 }
 
 fn frame_info(t: i64) -> FrameInfo {
@@ -314,6 +361,20 @@ mod tests {
         assert_eq!(input_size(&wf(1200, 900, 1000, 800)), Some((1000, 800)));
         assert_eq!(input_size(&wf(1, 600, 800, 600)), None);
         assert_eq!(input_size(&wf(0, 0, 800, 600)), None);
+    }
+
+    #[test]
+    fn stale_or_minimised_sizes_are_skipped() {
+        // Minimised: never, first frame or not.
+        assert!(!size_ok((160, 28), None, true, 0));
+        assert!(!size_ok((1366, 768), None, false, 0));
+        // First frame from before a restore: skipped, until the limit.
+        assert!(!size_ok((160, 28), Some((1366, 768)), true, 0));
+        assert!(size_ok((160, 28), Some((1366, 768)), true, 60));
+        // Matching first frame (WGC evens the size; borders differ a little).
+        assert!(size_ok((1366, 766), Some((1366, 768)), true, 0));
+        // Later resizes are scaled into the output size: allowed.
+        assert!(size_ok((800, 600), Some((1366, 768)), false, 0));
     }
 
     #[test]

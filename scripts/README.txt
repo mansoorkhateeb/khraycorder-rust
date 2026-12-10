@@ -1,4 +1,4 @@
-﻿khraycorder 1.0.0 - the lean screen recorder for Windows
+﻿khraycorder 1.0.1 - the lean screen recorder for Windows
 
 1. Run khraycorder.exe. It sits in the tray (check the ^ overflow area).
 2. Left-click the tray icon to open the window; right-click for the menu.

@@ -41,6 +41,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC}
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
 
 use bitstream::ParamSets;
 use mft::{AacEncoder, EncoderEvent, HwVideoEncoder};
@@ -104,6 +105,24 @@ pub fn com_init_mta() {
     // SAFETY: no preconditions. S_FALSE (already initialised) is fine; we
     // never uninitialise, the threads live as long as the recording.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+}
+
+/// Registers the calling thread with MMCSS as a "Capture" task, like the
+/// capture thread, until the thread ends (Windows reverts it then).
+///
+/// Measured 2026-12-09 (Valorant ~100 fps on the 940MX, i7-7500U 2C/4T):
+/// at normal priority the encoder threads lost the CPU to the game for
+/// seconds at a time (ProcessInput avg 22 ms, stalls up to 13 s, 44,678
+/// frames dropped in 27 min) while the MMCSS capture thread kept up. Our
+/// work is ~1-2% CPU, so being scheduled promptly costs the game little.
+fn mmcss_boost(thread: &'static str) {
+    let mut task_index = 0u32;
+    // SAFETY: static wide string; valid out-pointer. The handle is never
+    // reverted: the boost should last as long as the thread.
+    match unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Capture"), &mut task_index) } {
+        Ok(_) => tracing::debug!(thread, "thread registered with MMCSS"),
+        Err(e) => tracing::warn!(thread, error = %e, "MMCSS registration failed"),
+    }
 }
 
 /// Media Foundation started for the lifetime of this guard.
@@ -269,6 +288,7 @@ impl SamplePool {
             .name("sample-pool".into())
             .spawn(move || {
                 com_init_mta();
+                mmcss_boost("sample-pool");
                 let slots = slots;
                 let mut stats = PoolStats::default();
                 let mut next = 0;
@@ -558,7 +578,10 @@ impl EncoderSession {
         let writer = Writer::new(specs, recycle_tx);
         let writer_thread = std::thread::Builder::new()
             .name("mp4-writer".into())
-            .spawn(move || output::writer_loop(writer, writer_rx))
+            .spawn(move || {
+                mmcss_boost("mp4-writer");
+                output::writer_loop(writer, writer_rx)
+            })
             .map_err(|e| EncodeError::Thread("mp4-writer", e.to_string()))?;
 
         let (enc_tx, enc_rx) = mpsc::channel();
@@ -567,6 +590,7 @@ impl EncoderSession {
             .name("mft-events".into())
             .spawn(move || {
                 com_init_mta();
+                mmcss_boost("mft-events");
                 // Ends when the MFT shuts down or the encoder thread is gone.
                 while let Some(ev) = events.next() {
                     if pump_tx.send(EncMsg::Event(ev)).is_err() {
@@ -583,6 +607,7 @@ impl EncoderSession {
         let enc_thread = std::thread::Builder::new()
             .name("encoder".into())
             .spawn(move || {
+                mmcss_boost("encoder");
                 encoder_loop(encoder, codec, key_interval, enc_rx, enc_writer, recycle_rx)
             })
             .map_err(|e| EncodeError::Thread("encoder", e.to_string()))?;
