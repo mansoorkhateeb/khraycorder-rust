@@ -33,6 +33,10 @@ pub enum Output {
         fps: u32,
         /// Encoder low-latency mode (config `recording.low_latency`).
         low_latency: bool,
+        /// Raised GPU priority while recording (config `recording.gpu_priority`).
+        gpu_priority: bool,
+        /// Adaptive frame-rate cap (config `recording.adaptive_fps`).
+        adaptive_fps: bool,
     },
     /// `--dump-frame`: convert one frame, write it out, stop.
     Dump(PathBuf),
@@ -183,12 +187,16 @@ impl Recording {
                 quality,
                 fps,
                 low_latency,
+                gpu_priority,
+                adaptive_fps,
                 ..
             } => sink::Mode::Record(sink::RecordConfig {
                 codec,
                 quality,
                 fps,
                 low_latency,
+                gpu_priority,
+                adaptive_fps,
                 audio: audio
                     .as_ref()
                     .map(|a| (a.configs.clone(), a.targets.clone())),

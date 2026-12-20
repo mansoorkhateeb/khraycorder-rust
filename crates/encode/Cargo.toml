@@ -15,7 +15,9 @@ workspace = true
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi", # IDXGIDevice::SetGPUThreadPriority (gpu_priority.rs)
     "Win32_Graphics_Dxgi_Common",
+    "Wdk_Graphics_Direct3D", # D3DKMT scheduling class (gpu_priority.rs)
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_SystemInformation",

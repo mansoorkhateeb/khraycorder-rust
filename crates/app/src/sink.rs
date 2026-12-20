@@ -12,6 +12,7 @@ use capture::frame::FrameInfo;
 use capture::topology::Rotation as CapRotation;
 use capture::{FrameSink, ID3D11Texture2D, SinkError};
 use convert::{InputDesc, Region, Rotation, VideoConverter};
+use encode::adaptive::RateGovernor;
 use encode::{AudioStreamConfig, Codec, EncoderSession, Outputs, VideoSettings};
 
 use crate::audio_thread::AudioTargets;
@@ -26,6 +27,8 @@ pub struct RecordConfig {
     pub quality: u32,
     pub fps: u32,
     pub low_latency: bool,
+    pub gpu_priority: bool,
+    pub adaptive_fps: bool,
     /// AAC tracks to create, and where to send their ports.
     pub audio: Option<(Vec<AudioStreamConfig>, Sender<AudioTargets>)>,
 }
@@ -116,6 +119,9 @@ pub struct VideoSink {
     /// Last preview frame or failed attempt (QPC).
     preview_last: i64,
     input: Option<InputDesc>,
+    /// Adaptive frame-rate cap (config `recording.adaptive_fps`); the capture
+    /// loop reads it through [`FrameSink::fps_cap`].
+    governor: Option<RateGovernor>,
 }
 
 impl VideoSink {
@@ -126,7 +132,12 @@ impl VideoSink {
         qpc_freq: i64,
         shared: Arc<Shared>,
     ) -> Self {
+        let governor = match &mode {
+            Mode::Record(cfg) if cfg.adaptive_fps => Some(RateGovernor::new(cfg.fps, qpc_freq)),
+            _ => None,
+        };
         Self {
+            governor,
             mode,
             debug_stage: DebugStage::from_env(),
             crop,
@@ -244,6 +255,7 @@ impl VideoSink {
             quality: cfg.quality,
             gop_seconds: 2,
             low_latency: cfg.low_latency,
+            gpu_priority: cfg.gpu_priority,
         };
         // Later segments start their own timeline at zero.
         let origin = if self.segment == 1 {
@@ -376,6 +388,24 @@ impl FrameSink for VideoSink {
                 let frame = enc.acquire_frame();
                 let t1 = std::time::Instant::now();
                 self.timing.acquire.add(t1 - t0);
+                if let Some(g) = self.governor.as_mut() {
+                    if let Some(c) = g.on_frame(info.time_qpc, frame.is_none()) {
+                        // Rare (at most once a second), so a log line is fine.
+                        let msg = if c.to < c.from {
+                            "encoder behind: lowering the frame rate"
+                        } else {
+                            "encoder keeping up: raising the frame rate"
+                        };
+                        info!(
+                            from = c.from,
+                            to = c.to,
+                            offered = c.offered,
+                            dropped = c.dropped,
+                            next_try_after_s = c.probe_wait,
+                            "{msg}"
+                        );
+                    }
+                }
                 let Some(frame) = frame else {
                     self.shared.dropped.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -448,6 +478,10 @@ impl FrameSink for VideoSink {
 
     fn finished(&self) -> bool {
         self.done
+    }
+
+    fn fps_cap(&self) -> Option<u32> {
+        self.governor.as_ref().map(RateGovernor::fps)
     }
 }
 

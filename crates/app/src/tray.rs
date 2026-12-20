@@ -518,6 +518,8 @@ impl Tray {
                 quality: r.quality,
                 fps: r.fps,
                 low_latency: r.low_latency,
+                gpu_priority: r.gpu_priority,
+                adaptive_fps: r.adaptive_fps,
             },
             region: None,
             system_audio: r.system_audio,

@@ -87,6 +87,12 @@ pub trait FrameSink {
         true
     }
 
+    /// Polled once per loop iteration: a lower frame-rate cap for now (the
+    /// encoder is behind), or `None` for the configured cap. Must be cheap.
+    fn fps_cap(&self) -> Option<u32> {
+        None
+    }
+
     /// Polled once per loop iteration; `true` ends capture cleanly.
     fn finished(&self) -> bool {
         false
@@ -309,6 +315,9 @@ impl<S: FrameSink> Session<'_, S> {
         if just_resumed {
             self.limiter.reset();
         }
+        // None: the configured cap (set_fps clamps to it).
+        self.limiter
+            .set_fps(self.sink.fps_cap().unwrap_or(u32::MAX));
 
         // A skipped frame is still held: wait for its slot (at most one frame
         // interval; new presents accumulate meanwhile), then send it before

@@ -1,6 +1,6 @@
 //! Hardware video + AAC audio encoding into fragmented MP4.
 //!
-//! Frames arrive as D3D11 textures from Media Foundation's sample pool
+//! Frames arrive as D3D11 textures from our own sample pool
 //! (written by the video processor) and go straight to the hardware encoder
 //! MFT, so nothing leaves the GPU until it is compressed. We drive the MFT
 //! ourselves (no Sink Writer) and write the MP4 with our own muxer, because
@@ -8,14 +8,15 @@
 //! CLAUDE.md gotchas), and the replay buffer needs the encoded packets.
 //!
 //! Threads:
-//! - capture thread: takes ready pool samples, converts into them, submits;
-//! - `sample-pool`: allocates pool samples ahead of the capture thread;
+//! - capture thread: picks a free pool sample, converts into it, submits;
 //! - `encoder`: feeds the asynchronous MFT and collects its output;
 //! - `mft-events`: blocks on the MFT's event queue, forwards events;
 //! - `mp4-writer`: muxes packets and does all file I/O;
 //! - audio thread (app): encodes AAC through its [`AudioPort`]s.
 
+pub mod adaptive;
 pub mod bitstream;
+mod gpu_priority;
 mod mft;
 pub use mux::mp4;
 mod output;
@@ -25,11 +26,11 @@ pub mod timing;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 use windows::core::{Interface, GUID};
@@ -159,6 +160,8 @@ pub fn local_timestamp() -> String {
 pub struct EncoderInfo {
     pub name: String,
     pub hardware: bool,
+    /// The MFT allocates its output samples (else we reuse one of ours).
+    pub provides_samples: bool,
     pub rate_control: &'static str,
     pub applied: Vec<&'static str>,
     pub rejected: Vec<&'static str>,
@@ -249,30 +252,28 @@ fn only_reference(sample: &IMFSample) -> bool {
     remaining == 1
 }
 
-/// What the pool thread saw, for the end-of-recording summary.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PoolStats {
-    /// Frames handed to the capture thread.
-    pub handed_out: u64,
-    /// Times every texture was still with the encoder (the thread waited).
-    pub empty: u64,
-}
-
 /// Our own encoder input pool: `POOL_SIZE` NV12 textures, each wrapped once
-/// in an `IMFSample`, all created up front. A thread keeps `POOL_READY`
-/// empty frames ready, so the capture thread takes one without blocking.
+/// in an `IMFSample`, all created up front. The capture thread picks a free
+/// one itself: a texture is free once only the pool holds its sample (the
+/// encoder has released it), and checking that is one AddRef/Release pair
+/// per slot, so `take` never blocks and needs no other thread.
 ///
 /// Why not Media Foundation's sample allocator: measured on HD 620, its
 /// `AllocateSample` took a steady ~30 ms per call while the Intel MFT was
 /// encoding (not the device-manager lock: that waited 4 us), which capped
-/// encoding at ~33 fps. A texture is free again once only the pool holds its
-/// sample: the encoder has released it. The encoder reads it through the same
-/// D3D11 device and immediate context as the video processor writes it, so
-/// the driver orders the GPU accesses; no fence is needed.
+/// encoding at ~33 fps. The encoder reads a texture through the same D3D11
+/// device and immediate context as the video processor writes it, so the
+/// driver orders the GPU accesses; no fence is needed.
+///
+/// Why no helper thread (until 1.0.1 a `sample-pool` thread kept 2 frames
+/// ready): with a game on every core that thread wasn't scheduled in time,
+/// and the capture thread found nothing ready although textures were free
+/// (Valorant clip 2026-12-10: 566 drops, 0 times the pool was really empty).
 struct SamplePool {
-    ready: Option<Receiver<VideoFrame>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<PoolStats>>,
+    slots: Vec<VideoFrame>,
+    /// Round robin: the search starts after the slot handed out last.
+    next: usize,
+    handed_out: u64,
 }
 
 impl SamplePool {
@@ -280,65 +281,25 @@ impl SamplePool {
         let slots = (0..POOL_SIZE)
             .map(|_| create_pool_frame(device, s))
             .collect::<Result<Vec<_>, _>>()?;
-        let (tx, rx) = mpsc::sync_channel(POOL_READY);
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let slots = Sendable(slots);
-        let thread = std::thread::Builder::new()
-            .name("sample-pool".into())
-            .spawn(move || {
-                com_init_mta();
-                mmcss_boost("sample-pool");
-                let slots = slots;
-                let mut stats = PoolStats::default();
-                let mut next = 0;
-                while !flag.load(Ordering::Relaxed) {
-                    // Round robin from the slot after the last one handed out.
-                    let free = (0..slots.0.len())
-                        .map(|k| (next + k) % slots.0.len())
-                        .find(|&i| only_reference(&slots.0[i].sample));
-                    let Some(i) = free else {
-                        stats.empty += 1;
-                        std::thread::sleep(POOL_EMPTY_WAIT);
-                        continue;
-                    };
-                    next = i + 1;
-                    // Blocks while POOL_READY frames wait; fails once the
-                    // session drops the receiver.
-                    if tx.send(slots.0[i].share()).is_err() {
-                        break;
-                    }
-                    stats.handed_out += 1;
-                }
-                stats
-            })
-            .map_err(|e| EncodeError::Thread("sample-pool", e.to_string()))?;
         Ok(Self {
-            ready: Some(rx),
-            stop,
-            thread: Some(thread),
+            slots,
+            next: 0,
+            handed_out: 0,
         })
     }
 
+    /// A free slot, or `None` when the encoder still holds every texture.
+    /// Only this (capture) thread hands slots out, so a slot seen free stays
+    /// free until it is taken here.
     #[inline]
-    fn take(&self) -> Option<VideoFrame> {
-        self.ready.as_ref()?.try_recv().ok()
-    }
-
-    /// Stops the thread; ready frames go back to the pool.
-    fn stop(&mut self) -> PoolStats {
-        self.stop.store(true, Ordering::Relaxed);
-        self.ready = None; // unblocks a pending send
-        self.thread
-            .take()
-            .and_then(|t| t.join().ok())
-            .unwrap_or_default()
-    }
-}
-
-impl Drop for SamplePool {
-    fn drop(&mut self) {
-        self.stop();
+    fn take(&mut self) -> Option<VideoFrame> {
+        let n = self.slots.len();
+        let i = (0..n)
+            .map(|k| (self.next + k) % n)
+            .find(|&i| only_reference(&self.slots[i].sample))?;
+        self.next = i + 1;
+        self.handed_out += 1;
+        Some(self.slots[i].share())
     }
 }
 
@@ -394,10 +355,6 @@ pub(crate) enum EncMsg {
 /// behind, the pool runs dry and frames are dropped (counted) instead of
 /// queueing up latency and memory.
 const POOL_SIZE: usize = 10;
-/// Empty frames kept ready for the capture thread (out of POOL_SIZE).
-const POOL_READY: usize = 2;
-/// Pool thread back-off while the encoder holds every sample.
-const POOL_EMPTY_WAIT: Duration = Duration::from_millis(2);
 /// How long finishing waits for the encoder to drain.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -475,6 +432,11 @@ pub struct EncoderSession {
     ports: Vec<AudioPort>,
     origin_qpc: i64,
     pub stats: SubmitStats,
+    /// Pool-empty drops, shared with the encoder thread's per-second log.
+    drops: Arc<AtomicU64>,
+    /// Raised GPU priority (config `recording.gpu_priority`); restored when
+    /// the session is dropped, after `Drop` has finished the encoder.
+    _gpu_priority: Option<gpu_priority::GpuPriority>,
 }
 
 impl EncoderSession {
@@ -488,6 +450,11 @@ impl EncoderSession {
         origin_qpc: i64,
         qpc_freq: i64,
     ) -> Result<Self, EncodeError> {
+        // Before the MFT creates any GPU context of its own.
+        let gpu_priority = settings
+            .gpu_priority
+            .then(|| gpu_priority::GpuPriority::raise(device));
+
         // --- device manager -------------------------------------------------
         let mut token = 0u32;
         let mut manager = None;
@@ -509,6 +476,7 @@ impl EncoderSession {
             rate_control = info.rate_control,
             quality = settings.quality,
             applied = ?info.applied,
+            provides_samples = info.provides_samples,
             rejected = ?info.rejected,
             "video encoder configured"
         );
@@ -604,11 +572,21 @@ impl EncoderSession {
         let codec = settings.codec;
         let key_interval = i64::from(settings.gop_seconds.max(1)) * 10_000_000;
         let enc_writer = writer_tx.clone();
+        let drops = Arc::new(AtomicU64::new(0));
+        let enc_drops = drops.clone();
         let enc_thread = std::thread::Builder::new()
             .name("encoder".into())
             .spawn(move || {
                 mmcss_boost("encoder");
-                encoder_loop(encoder, codec, key_interval, enc_rx, enc_writer, recycle_rx)
+                encoder_loop(
+                    encoder,
+                    codec,
+                    key_interval,
+                    enc_rx,
+                    enc_writer,
+                    recycle_rx,
+                    &enc_drops,
+                )
             })
             .map_err(|e| EncodeError::Thread("encoder", e.to_string()))?;
 
@@ -655,6 +633,8 @@ impl EncoderSession {
             ports,
             origin_qpc,
             stats: SubmitStats::default(),
+            drops,
+            _gpu_priority: gpu_priority,
         })
     }
 
@@ -690,6 +670,7 @@ impl EncoderSession {
         let frame = self.pool.take();
         if frame.is_none() {
             self.stats.pool_empty += 1;
+            self.drops.fetch_add(1, Ordering::Relaxed);
         }
         frame
     }
@@ -727,7 +708,6 @@ impl EncoderSession {
         let (Some(enc), Some(writer)) = (self.enc_thread.take(), self.writer_thread.take()) else {
             return Ok(MuxStats::default());
         };
-        let pool = self.pool.stop();
         let _ = self.enc_tx.send(EncMsg::Finish(end_hns));
         let enc_stats = enc
             .join()
@@ -740,8 +720,7 @@ impl EncoderSession {
             path = %self.path.as_deref().map_or_else(|| "(none)".into(), |p| p.display().to_string()),
             frames_submitted = self.stats.submitted,
             pool_empty_drops = self.stats.pool_empty,
-            pool_handed_out = pool.handed_out,
-            pool_empty_waits = pool.empty,
+            pool_handed_out = self.pool.handed_out,
             frames_encoded = enc_stats.frames_in,
             video_packets = enc_stats.packets_out,
             keyframes = enc_stats.keyframes,
@@ -787,6 +766,68 @@ fn note_error(stats: &mut EncoderStats, e: &dyn std::fmt::Display) {
     }
 }
 
+/// Encoder-side numbers for the once-a-second `encoder 1s` log line, so a
+/// game session shows where frames are lost: dropped before the encoder (pool
+/// empty), waiting for the MFT to ask (`queued`), or slow inside it (latency).
+struct SecondStats {
+    start: Instant,
+    frames_in: u32,
+    packets_out: u32,
+    latency_sum: Duration,
+    latency_max: Duration,
+    input_max: Duration,
+    drops_seen: u64,
+}
+
+impl SecondStats {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            frames_in: 0,
+            packets_out: 0,
+            latency_sum: Duration::ZERO,
+            latency_max: Duration::ZERO,
+            input_max: Duration::ZERO,
+            drops_seen: 0,
+        }
+    }
+
+    #[inline]
+    fn on_output(&mut self, latency: Duration) {
+        self.packets_out += 1;
+        self.latency_sum += latency;
+        self.latency_max = self.latency_max.max(latency);
+    }
+
+    /// Logs and resets once at least a second has passed.
+    #[inline]
+    fn maybe_log(&mut self, drops: &AtomicU64, queued: usize, in_mft: usize) {
+        if self.start.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let total = drops.load(Ordering::Relaxed);
+        let dropped = total - self.drops_seen;
+        if self.frames_in > 0 || self.packets_out > 0 || dropped > 0 {
+            let avg_us = self.latency_sum.as_micros() / u128::from(self.packets_out.max(1));
+            info!(
+                frames_in = self.frames_in,
+                packets_out = self.packets_out,
+                pool_drops = dropped,
+                queued,
+                in_mft,
+                lat_avg_us = avg_us,
+                lat_max_us = self.latency_max.as_micros(),
+                input_max_us = self.input_max.as_micros(),
+                "encoder 1s"
+            );
+        }
+        *self = Self {
+            drops_seen: total,
+            ..Self::new()
+        };
+    }
+}
+
 /// Feeds the asynchronous MFT: frames wait in `queue` until the MFT asks for
 /// input; each HaveOutput event yields one packet for the writer.
 fn encoder_loop(
@@ -796,9 +837,14 @@ fn encoder_loop(
     rx: Receiver<EncMsg>,
     writer: Sender<WriterMsg>,
     recycle: Receiver<Vec<u8>>,
+    drops: &AtomicU64,
 ) -> EncoderStats {
     com_init_mta();
     let mut stats = EncoderStats::default();
+    let mut second = SecondStats::new();
+    // When each frame inside the MFT went in (B-frames are off, so packets
+    // come out in input order). The pool bounds it: no reallocation.
+    let mut in_mft: VecDeque<Instant> = VecDeque::with_capacity(POOL_SIZE + 1);
     let mut keys = KeyframeClock::new(key_interval_hns);
     let mut force_from: Option<i64> = None;
     let mut queue: VecDeque<Sendable<IMFSample>> = VecDeque::with_capacity(POOL_SIZE);
@@ -831,6 +877,9 @@ fn encoder_loop(
                 encoder.output()
             }) {
                 Ok(Some(sample)) => {
+                    if let Some(t) = in_mft.pop_front() {
+                        second.on_output(t.elapsed());
+                    }
                     let packet = mft::with_sample_bytes(&sample, |bytes, meta| {
                         let mut data = recycle.try_recv().unwrap_or_default();
                         data.clear();
@@ -885,11 +934,24 @@ fn encoder_loop(
             if (due || requested) && encoder.force_keyframe() {
                 stats.forced_keyframes += 1;
             }
-            match timed(&mut stats.input_time, || encoder.input(&s.0)) {
-                Ok(()) => stats.frames_in += 1,
+            let t0 = Instant::now();
+            let r = encoder.input(&s.0);
+            let took = t0.elapsed();
+            stats.input_time.0 += took;
+            stats.input_time.1 = stats.input_time.1.max(took);
+            second.input_max = second.input_max.max(took);
+            match r {
+                Ok(()) => {
+                    stats.frames_in += 1;
+                    second.frames_in += 1;
+                    if in_mft.len() < in_mft.capacity() {
+                        in_mft.push_back(t0);
+                    }
+                }
                 Err(e) => note_error(&mut stats, &e),
             }
         }
+        second.maybe_log(drops, queue.len(), in_mft.len());
         if finishing.is_some() && queue.is_empty() && !draining {
             draining = true;
             if let Err(e) = encoder.drain() {

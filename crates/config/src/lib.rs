@@ -52,6 +52,14 @@ pub struct Recording {
     /// (~50 ms later output). On: one frame in flight, which on HD 620 caps
     /// encoding at ~33 fps.
     pub low_latency: bool,
+    /// Experimental, off by default: while recording, raise this process's
+    /// GPU scheduling priority so the encoder isn't starved by a game. On
+    /// Optimus the Intel GPU also shows the game's frames, so this can cost
+    /// game FPS. Measure both before keeping it on.
+    pub gpu_priority: bool,
+    /// Lower the frame-rate cap while the encoder falls behind (evenly spaced
+    /// frames instead of random drops), and raise it again once it keeps up.
+    pub adaptive_fps: bool,
     /// Record the whole display or one window.
     pub source: SourceKind,
     /// The chosen window's program (`RDR2.exe`), to find it again later.
@@ -73,6 +81,8 @@ impl Default for Recording {
             system_audio: true,
             mic: false,
             low_latency: false,
+            gpu_priority: false,
+            adaptive_fps: true,
             source: SourceKind::Display,
             window_exe: String::new(),
             window_title: String::new(),
@@ -340,6 +350,8 @@ mod tests {
         assert_eq!(c.recording.codec, Codec::Hevc);
         assert_eq!(c.recording.quality, 70);
         assert!(!c.recording.low_latency, "low latency is off by default");
+        assert!(!c.recording.gpu_priority, "GPU priority is off by default");
+        assert!(c.recording.adaptive_fps, "adaptive fps is on by default");
         assert_eq!(c.hotkeys, Hotkeys::default());
     }
 
@@ -409,6 +421,8 @@ window_exe = \"RDR2.exe\"
         c.recording.fps = 144;
         c.recording.mic = true;
         c.recording.low_latency = true;
+        c.recording.gpu_priority = true;
+        c.recording.adaptive_fps = false;
         c.recording.source = SourceKind::Window;
         c.recording.window_exe = "RDR2.exe".into();
         c.recording.window_title = "Red Dead Redemption 2".into();

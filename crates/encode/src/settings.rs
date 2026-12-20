@@ -15,6 +15,9 @@ pub struct VideoSettings {
     /// Quick Sync low-latency mode. Off by default: measured on HD 620 it
     /// keeps one frame in flight (~30 ms each), capping encoding at ~33 fps.
     pub low_latency: bool,
+    /// Raise GPU scheduling priority while the session runs (experimental,
+    /// off by default; see `gpu_priority.rs`).
+    pub gpu_priority: bool,
 }
 
 impl VideoSettings {
@@ -56,6 +59,7 @@ mod tests {
             quality,
             gop_seconds: 2,
             low_latency: false,
+            gpu_priority: false,
         }
     }
 

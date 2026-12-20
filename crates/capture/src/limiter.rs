@@ -6,6 +6,10 @@
 //! within a quarter interval before the next due time.
 
 pub(crate) struct FrameLimiter {
+    /// The configured cap; [`set_fps`](Self::set_fps) never goes above it.
+    max_fps: u32,
+    fps: u32,
+    freq: i64,
     interval: i64,
     tolerance: i64,
     next_due: Option<i64>,
@@ -13,11 +17,28 @@ pub(crate) struct FrameLimiter {
 
 impl FrameLimiter {
     pub(crate) fn new(fps: u32, qpc_freq: i64) -> Self {
-        let interval = qpc_freq / i64::from(fps.max(1));
+        let fps = fps.max(1);
+        let interval = qpc_freq / i64::from(fps);
         Self {
+            max_fps: fps,
+            fps,
+            freq: qpc_freq,
             interval,
             tolerance: interval / 4,
             next_due: None,
+        }
+    }
+
+    /// Changes the cap (clamped to 1..=the configured cap). Cheap when
+    /// unchanged, so it can be called every loop iteration. The grid carries
+    /// on from the next due time.
+    #[inline]
+    pub(crate) fn set_fps(&mut self, fps: u32) {
+        let fps = fps.clamp(1, self.max_fps);
+        if fps != self.fps {
+            self.fps = fps;
+            self.interval = self.freq / i64::from(fps);
+            self.tolerance = self.interval / 4;
         }
     }
 
@@ -102,6 +123,16 @@ mod tests {
         assert!(!l.accept(FREQ + 1_000));
         assert!(l.accept(5 * FREQ));
         assert!(l.accept(5 * FREQ + FREQ / 60));
+    }
+
+    #[test]
+    fn set_fps_lowers_and_restores_but_never_exceeds_the_cap() {
+        let mut l = FrameLimiter::new(60, FREQ);
+        l.set_fps(30);
+        let n = (0..600).filter(|&k| l.accept(FREQ + k * FREQ / 60)).count();
+        assert_eq!(n, 300);
+        l.set_fps(240);
+        assert_eq!(l.fps, 60);
     }
 
     #[test]

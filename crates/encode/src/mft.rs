@@ -127,8 +127,9 @@ impl EventSource {
 pub(crate) struct HwVideoEncoder {
     transform: IMFTransform,
     activate: IMFActivate,
-    provides_samples: bool,
-    out_size: u32,
+    /// Our output sample when the MFT doesn't provide its own: made once and
+    /// reused, instead of a fresh 1 MB buffer per frame.
+    out_sample: Option<IMFSample>,
     codec_api: Option<ICodecAPI>,
     pub info: EncoderInfo,
 }
@@ -245,6 +246,12 @@ impl HwVideoEncoder {
         // SAFETY: valid transform; output stream 0 exists.
         let stream = unsafe { transform.GetOutputStreamInfo(0) }.ctx("GetOutputStreamInfo")?;
         let provides_samples = stream.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+        info.provides_samples = provides_samples;
+        let out_sample = if provides_samples {
+            None
+        } else {
+            Some(new_memory_sample(stream.cbSize.max(1 << 20))?)
+        };
         let events: IMFMediaEventGenerator =
             transform.cast().ctx("encoder IMFMediaEventGenerator")?;
         // SAFETY: types are set; these messages start the stream.
@@ -260,8 +267,7 @@ impl HwVideoEncoder {
             Self {
                 transform,
                 activate,
-                provides_samples,
-                out_size: stream.cbSize.max(1 << 20),
+                out_sample,
                 codec_api,
                 info,
             },
@@ -287,10 +293,20 @@ impl HwVideoEncoder {
     /// Call once per HaveOutput event. `None` when the encoder renegotiated
     /// its output type instead of producing a sample.
     pub fn output(&self) -> Result<Option<IMFSample>, EncodeError> {
-        let provided = if self.provides_samples {
-            None
-        } else {
-            Some(new_memory_sample(self.out_size)?)
+        let provided = match &self.out_sample {
+            Some(s) => {
+                // The previous packet was copied out already. Clear what the
+                // MFT set last time: it may only set CleanPoint on keyframes.
+                // SAFETY: valid sample with one buffer; no one else uses it.
+                unsafe {
+                    let _ = s.DeleteAllItems();
+                    if let Ok(b) = s.GetBufferByIndex(0) {
+                        let _ = b.SetCurrentLength(0);
+                    }
+                }
+                Some(s.clone())
+            }
+            None => None,
         };
         let mut buf = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,

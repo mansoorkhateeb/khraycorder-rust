@@ -9,7 +9,9 @@ pub enum CaptureError {
 
     #[error(
         "the selected display is driven by {name} (vendor {vendor_id:#06x}); \
-         capture must run on the adapter that owns the output and never on NVIDIA"
+         capture must run on the adapter that owns the output and never on NVIDIA. \
+         Fix: Windows Settings > Display > Graphics settings, add khraycorder.exe, choose Power saving, \
+         then restart khraycorder"
     )]
     WrongAdapter { name: String, vendor_id: u32 },
 

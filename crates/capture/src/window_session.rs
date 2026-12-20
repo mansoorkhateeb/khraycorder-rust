@@ -164,6 +164,9 @@ impl<S: FrameSink> Loop<'_, S> {
             }
         }
         self.paused = paused;
+        // None: the configured cap (set_fps clamps to it).
+        self.limiter
+            .set_fps(self.sink.fps_cap().unwrap_or(u32::MAX));
 
         if let Some(p) = self.pending {
             let now = qpc_now();

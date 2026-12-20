@@ -67,6 +67,8 @@ const ID_STATUS: i32 = 112;
 const ID_REPLAY_SECONDS: i32 = 113;
 const ID_REPLAY_AUTOSTART: i32 = 114;
 const ID_LOW_LATENCY: i32 = 115;
+const ID_GPU_PRIORITY: i32 = 116;
+const ID_ADAPTIVE_FPS: i32 = 117;
 const ID_TAB: i32 = 200;
 const ID_SOURCE: i32 = 201;
 const ID_PREVIEW: i32 = 203;
@@ -236,6 +238,8 @@ struct Form {
     codec: i32,
     cursor: bool,
     low_latency: bool,
+    gpu_priority: bool,
+    adaptive_fps: bool,
     system_audio: bool,
     mic: bool,
     replay_seconds: String,
@@ -266,6 +270,8 @@ fn apply_form(base: &Config, form: &Form) -> Result<Config, String> {
     };
     r.cursor = form.cursor;
     r.low_latency = form.low_latency;
+    r.gpu_priority = form.gpu_priority;
+    r.adaptive_fps = form.adaptive_fps;
     r.system_audio = form.system_audio;
     r.mic = form.mic;
     c.replay.seconds = match form.replay_seconds.trim().parse::<u32>() {
@@ -881,6 +887,26 @@ fn create(cfg: &Config, path: Option<PathBuf>, tab: Tab) -> windows::core::Resul
             ID_LOW_LATENCY,
             (170, y, 330, 22),
         );
+        y += 26;
+        add(
+            video,
+            w!("BUTTON"),
+            "Raise GPU priority while recording (experimental)",
+            WS_TABSTOP | BS_AUTOCHECKBOX,
+            0,
+            ID_GPU_PRIORITY,
+            (170, y, 334, 22),
+        );
+        y += 26;
+        add(
+            video,
+            w!("BUTTON"),
+            "Lower the frame rate when the encoder falls behind",
+            WS_TABSTOP | BS_AUTOCHECKBOX,
+            0,
+            ID_ADAPTIVE_FPS,
+            (170, y, 334, 22),
+        );
 
         // --- Audio tab ---
         add(
@@ -1044,6 +1070,8 @@ fn fill_settings(hwnd: HWND, cfg: &Config) {
     for (id, on) in [
         (ID_CURSOR, r.cursor),
         (ID_LOW_LATENCY, r.low_latency),
+        (ID_GPU_PRIORITY, r.gpu_priority),
+        (ID_ADAPTIVE_FPS, r.adaptive_fps),
         (ID_SYSAUDIO, r.system_audio),
         (ID_MIC, r.mic),
         (ID_REPLAY_AUTOSTART, cfg.replay.enabled),
@@ -1159,6 +1187,8 @@ fn read_form(hwnd: HWND) -> Form {
         codec: send(hwnd, ID_CODEC, CB_GETCURSEL) as i32,
         cursor: send(hwnd, ID_CURSOR, BM_GETCHECK) == 1,
         low_latency: send(hwnd, ID_LOW_LATENCY, BM_GETCHECK) == 1,
+        gpu_priority: send(hwnd, ID_GPU_PRIORITY, BM_GETCHECK) == 1,
+        adaptive_fps: send(hwnd, ID_ADAPTIVE_FPS, BM_GETCHECK) == 1,
         system_audio: send(hwnd, ID_SYSAUDIO, BM_GETCHECK) == 1,
         mic: send(hwnd, ID_MIC, BM_GETCHECK) == 1,
         replay_seconds: text_of(hwnd, ID_REPLAY_SECONDS),
@@ -1723,6 +1753,8 @@ mod tests {
             codec: 1,
             cursor: false,
             low_latency: true,
+            gpu_priority: true,
+            adaptive_fps: false,
             system_audio: true,
             mic: true,
             replay_seconds: "45".into(),
@@ -1739,6 +1771,8 @@ mod tests {
         assert_eq!(c.recording.codec, Codec::Hevc);
         assert!(!c.recording.cursor && c.recording.mic);
         assert!(c.recording.low_latency);
+        assert!(c.recording.gpu_priority);
+        assert!(!c.recording.adaptive_fps);
         assert_eq!(c.hotkeys.pause, "Ctrl+Alt+P");
         assert_eq!(c.replay.seconds, 45);
         assert!(c.replay.enabled);

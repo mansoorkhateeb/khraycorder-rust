@@ -2,6 +2,7 @@
 
 mod audio_thread;
 mod debug_dump;
+mod gpu_pref;
 mod hotkey;
 mod icons;
 mod main_window;
@@ -54,6 +55,10 @@ OPTIONS:
     --no-cursor         Don't draw the mouse pointer
     --no-audio          Don't record system audio (recorded by default)
     --mic               Also record the default microphone (separate track)
+    --gpu-priority      Experimental: raise GPU priority while recording, so a
+                        game starves the encoder less (can cost game FPS)
+    --no-adaptive-fps   Keep the fps cap even when the encoder falls behind
+                        (default: lower it, so frames stay evenly spaced)
     --dump-frame <PATH> Debug: convert one frame, write PATH.nv12 + PATH.png, exit
     -h, --help          Show this help
 
@@ -81,6 +86,8 @@ struct Args {
     cursor: bool,
     system_audio: bool,
     mic: bool,
+    gpu_priority: bool,
+    adaptive_fps: bool,
 }
 
 /// `x,y,w,h` in display pixels. Odd values are rounded down to even later.
@@ -124,6 +131,8 @@ fn parse_args<I: IntoIterator<Item = String>>(
         cursor: defaults.cursor,
         system_audio: defaults.system_audio,
         mic: defaults.mic,
+        gpu_priority: defaults.gpu_priority,
+        adaptive_fps: defaults.adaptive_fps,
     };
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -182,6 +191,8 @@ fn parse_args<I: IntoIterator<Item = String>>(
             "--no-cursor" => out.cursor = false,
             "--no-audio" => out.system_audio = false,
             "--mic" => out.mic = true,
+            "--gpu-priority" => out.gpu_priority = true,
+            "--no-adaptive-fps" => out.adaptive_fps = false,
             "--dump-frame" => {
                 out.dump_frame = Some(PathBuf::from(value(&mut it, "--dump-frame")?));
             }
@@ -244,8 +255,21 @@ fn init_logging() -> Option<WorkerGuard> {
     if let Some(e) = file_err {
         warn!(error = %format!("{e:#}"), "file logging disabled");
     }
+    match GPU_PREF.get() {
+        Some(gpu_pref::GpuPref::Set) => {
+            info!("GPU preference set to Power saving for this exe (keeps capture on the integrated GPU)")
+        }
+        Some(gpu_pref::GpuPref::Existing(v)) => {
+            info!(value = %v, "GPU preference for this exe (left as is)")
+        }
+        Some(gpu_pref::GpuPref::Failed(e)) => warn!(error = %e, "could not set the GPU preference"),
+        None => {}
+    }
     guard
 }
+
+/// Result of `gpu_pref::ensure_power_saving`, logged once logging is up.
+static GPU_PREF: std::sync::OnceLock<gpu_pref::GpuPref> = std::sync::OnceLock::new();
 
 fn print_topology(topo: &Topology) {
     let adapters = topo.adapters();
@@ -398,6 +422,8 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
             quality: args.quality,
             fps: args.fps,
             low_latency: cfg.recording.low_latency,
+            gpu_priority: args.gpu_priority,
+            adaptive_fps: args.adaptive_fps,
         },
     };
     let request = recorder::Request {
@@ -516,6 +542,8 @@ thread: {}
 
 fn main() -> ExitCode {
     install_panic_hook();
+    // Before anything touches DXGI: hybrid laptops need it (see gpu_pref.rs).
+    let _ = GPU_PREF.set(gpu_pref::ensure_power_saving());
     // Settings first (they supply option defaults); warnings are logged once
     // logging is up.
     let (cfg, cfg_path, mut cfg_warnings) = match config::default_path() {
@@ -584,8 +612,11 @@ mod tests {
                 cursor: true,
                 system_audio: true,
                 mic: false,
+                gpu_priority: false,
+                adaptive_fps: true,
             }
         );
+        assert!(parse(&["--gpu-priority"]).unwrap().unwrap().gpu_priority);
     }
 
     #[test]
