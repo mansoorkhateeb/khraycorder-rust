@@ -2,7 +2,7 @@
 //! call for encoding lives here.
 //!
 //! - [`HwVideoEncoder`]: the GPU vendor's asynchronous hardware H.264/HEVC
-//!   MFT (Intel Quick Sync here), fed D3D11 textures via the DXGI device
+//!   MFT (Intel Quick Sync, NVIDIA NVENC), fed D3D11 textures via the DXGI device
 //!   manager, so frames never leave video memory.
 //! - [`AacEncoder`]: Microsoft's synchronous AAC-LC encoder MFT.
 
@@ -124,6 +124,46 @@ impl EventSource {
     }
 }
 
+fn subtype_of(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+    }
+}
+
+/// How Media Foundation names a GPU vendor, e.g. `VEN_10DE` for NVIDIA.
+fn vendor_tag(vendor_id: u32) -> String {
+    format!("VEN_{vendor_id:04X}")
+}
+
+fn vendor(a: &IMFActivate) -> Option<String> {
+    get_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
+}
+
+/// Every hardware encoder MFT for `codec` taking NV12.
+fn hardware_encoders(codec: Codec) -> Result<Vec<IMFActivate>, EncodeError> {
+    enum_mfts(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
+        MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        },
+        MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype_of(codec),
+        },
+    )
+}
+
+/// Whether Windows lists a hardware `codec` encoder for this GPU vendor.
+pub(crate) fn has_hardware_encoder(vendor_id: u32, codec: Codec) -> Result<bool, EncodeError> {
+    let wanted = vendor_tag(vendor_id);
+    Ok(hardware_encoders(codec)?
+        .iter()
+        .any(|a| vendor(a).is_some_and(|v| v.eq_ignore_ascii_case(&wanted))))
+}
+
 pub(crate) struct HwVideoEncoder {
     transform: IMFTransform,
     activate: IMFActivate,
@@ -139,37 +179,27 @@ pub(crate) struct HwVideoEncoder {
 unsafe impl Send for HwVideoEncoder {}
 
 impl HwVideoEncoder {
-    /// Finds and configures the hardware encoder. Prefers Intel (the
-    /// adapter that owns the display on this laptop); refuses software.
+    /// Finds and configures the hardware encoder of the GPU the frames are on
+    /// (`vendor_id`: Quick Sync on Intel, NVENC on NVIDIA). Another GPU's
+    /// encoder can't read those textures; software is refused.
     pub fn create(
         manager: &IMFDXGIDeviceManager,
+        vendor_id: u32,
         s: &VideoSettings,
     ) -> Result<(Self, EventSource), EncodeError> {
-        let subtype = match s.codec {
-            Codec::H264 => MFVideoFormat_H264,
-            Codec::Hevc => MFVideoFormat_HEVC,
-        };
-        let mut list = enum_mfts(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
-            MFT_REGISTER_TYPE_INFO {
-                guidMajorType: MFMediaType_Video,
-                guidSubtype: MFVideoFormat_NV12,
-            },
-            MFT_REGISTER_TYPE_INFO {
-                guidMajorType: MFMediaType_Video,
-                guidSubtype: subtype,
-            },
-        )?;
-        let vendor = |a: &IMFActivate| get_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
-        let pick = list
-            .iter()
-            .position(|a| vendor(a).is_some_and(|v| v.eq_ignore_ascii_case("VEN_8086")))
-            .or(if list.is_empty() { None } else { Some(0) })
+        let subtype = subtype_of(s.codec);
+        let list = hardware_encoders(s.codec)?;
+        let found: Vec<String> = list.iter().filter_map(vendor).collect();
+        let wanted = vendor_tag(vendor_id);
+        let activate = list
+            .into_iter()
+            .find(|a| vendor(a).is_some_and(|v| v.eq_ignore_ascii_case(&wanted)))
             .ok_or_else(|| {
-                EncodeError::SoftwareEncoder(format!("no hardware {} encoder", s.codec.name()))
+                EncodeError::SoftwareEncoder(format!(
+                    "no hardware {} encoder for GPU vendor {wanted}; Windows lists {found:?}",
+                    s.codec.name()
+                ))
             })?;
-        let activate = list.swap_remove(pick);
         let name = get_string(&activate, &MFT_FRIENDLY_NAME_Attribute)
             .or_else(|| get_string(&activate, &MFT_ENUM_HARDWARE_URL_Attribute))
             .unwrap_or_else(|| "unnamed encoder MFT".into());
@@ -340,6 +370,26 @@ impl HwVideoEncoder {
                 context: "encoder ProcessOutput",
                 source: e,
             }),
+        }
+    }
+
+    /// The parameter sets (Annex B) from the output type, for an encoder that
+    /// doesn't repeat them in the stream. Empty if it has none.
+    pub fn sequence_header(&self) -> Vec<u8> {
+        // SAFETY: valid transform and type; the buffer has the size the type
+        // reports for the blob.
+        unsafe {
+            let Ok(t) = self.transform.GetOutputCurrentType(0) else {
+                return Vec::new();
+            };
+            let Ok(len) = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) else {
+                return Vec::new();
+            };
+            let mut buf = vec![0u8; len as usize];
+            match t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut buf, None) {
+                Ok(()) => buf,
+                Err(_) => Vec::new(),
+            }
         }
     }
 
@@ -678,6 +728,12 @@ impl AacEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vendor_tags_match_media_foundation() {
+        assert_eq!(vendor_tag(0x8086), "VEN_8086");
+        assert_eq!(vendor_tag(0x10DE), "VEN_10DE");
+    }
     use mux::mp4::{Mp4Writer, TrackKind, TrackSpec};
     use windows::core::HSTRING;
 

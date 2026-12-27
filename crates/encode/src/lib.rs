@@ -35,10 +35,11 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -69,8 +70,9 @@ pub enum EncodeError {
         source: windows::core::Error,
     },
     #[error(
-        "no hardware encoder available ({0}). Refusing a software encoder: on this CPU it \
-         would cost far more than the performance budget. Check the Intel graphics driver."
+        "no hardware encoder available ({0}). Refusing a software encoder: it would cost far \
+         more CPU than a recorder should. Install or update the graphics driver of the GPU \
+         your monitor is plugged into."
     )]
     SoftwareEncoder(String),
     #[error("could not find the {0} encoder")]
@@ -155,6 +157,32 @@ pub fn local_timestamp() -> String {
     )
 }
 
+pub const VENDOR_INTEL: u32 = 0x8086;
+pub const VENDOR_NVIDIA: u32 = 0x10DE;
+
+/// Whether Windows lists a hardware encoder for this GPU vendor and codec.
+/// Only the driver's registration is checked; nothing is opened.
+pub fn has_hardware_encoder(vendor_id: u32, codec: Codec) -> bool {
+    let run = || {
+        let _mf = MfRuntime::start()?;
+        mft::has_hardware_encoder(vendor_id, codec)
+    };
+    run().unwrap_or_else(|e: EncodeError| {
+        warn!(error = %e, "listing hardware encoders failed");
+        false
+    })
+}
+
+/// PCI vendor of the GPU `device` runs on.
+fn device_vendor(device: &ID3D11Device) -> Result<u32, EncodeError> {
+    // SAFETY: valid device; plain COM getters.
+    unsafe {
+        let dxgi: IDXGIDevice = device.cast().ctx("query IDXGIDevice")?;
+        let adapter = dxgi.GetAdapter().ctx("IDXGIDevice::GetAdapter")?;
+        Ok(adapter.GetDesc().ctx("IDXGIAdapter::GetDesc")?.VendorId)
+    }
+}
+
 /// Which encoder was loaded and which settings it accepted.
 #[derive(Debug, Clone, Default)]
 pub struct EncoderInfo {
@@ -192,7 +220,17 @@ impl VideoFrame {
 
 /// One pool slot: an NV12 texture the video processor can render into,
 /// wrapped in a sample the encoder accepts. Called at start only.
-fn create_pool_frame(device: &ID3D11Device, s: &VideoSettings) -> Result<VideoFrame, EncodeError> {
+fn create_pool_frame(
+    device: &ID3D11Device,
+    s: &VideoSettings,
+    vendor_id: u32,
+) -> Result<VideoFrame, EncodeError> {
+    let mut bind = D3D11_BIND_RENDER_TARGET.0 as u32;
+    if vendor_id != VENDOR_INTEL {
+        // What Chromium gives the vendor MFTs; the Intel path is measured
+        // without it and stays as it is.
+        bind |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
+    }
     let desc = D3D11_TEXTURE2D_DESC {
         Width: s.width,
         Height: s.height,
@@ -204,7 +242,7 @@ fn create_pool_frame(device: &ID3D11Device, s: &VideoSettings) -> Result<VideoFr
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        BindFlags: bind,
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
@@ -277,9 +315,13 @@ struct SamplePool {
 }
 
 impl SamplePool {
-    fn start(device: &ID3D11Device, s: &VideoSettings) -> Result<Self, EncodeError> {
+    fn start(
+        device: &ID3D11Device,
+        s: &VideoSettings,
+        vendor_id: u32,
+    ) -> Result<Self, EncodeError> {
         let slots = (0..POOL_SIZE)
-            .map(|_| create_pool_frame(device, s))
+            .map(|_| create_pool_frame(device, s, vendor_id))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             slots,
@@ -432,6 +474,11 @@ pub struct EncoderSession {
     ports: Vec<AudioPort>,
     origin_qpc: i64,
     pub stats: SubmitStats,
+    /// Set on NVIDIA: flushed after each frame is written, or its MFT may not
+    /// see the new picture (Chromium does the same).
+    flush: Option<ID3D11DeviceContext>,
+    /// Nominal frame duration (100 ns), stamped on every input frame.
+    frame_hns: i64,
     /// Pool-empty drops, shared with the encoder thread's per-second log.
     drops: Arc<AtomicU64>,
     /// Raised GPU priority (config `recording.gpu_priority`); restored when
@@ -466,7 +513,8 @@ impl EncoderSession {
         unsafe { manager.ResetDevice(device, token) }.ctx("IMFDXGIDeviceManager::ResetDevice")?;
 
         // --- encoders -------------------------------------------------------
-        let (encoder, events) = HwVideoEncoder::create(&manager, &settings)?;
+        let vendor_id = device_vendor(device)?;
+        let (encoder, events) = HwVideoEncoder::create(&manager, vendor_id, &settings)?;
         let info = encoder.info.clone();
         info!(
             encoder = %info.name,
@@ -480,7 +528,7 @@ impl EncoderSession {
             rejected = ?info.rejected,
             "video encoder configured"
         );
-        if settings.codec == Codec::Hevc {
+        if settings.codec == Codec::Hevc && vendor_id == VENDOR_INTEL {
             // Measured on HD 620 (Kaby Lake), 1366x768 at 60 fps: HEVC used
             // ~21% of the Intel 3D engine vs ~3.4% for H.264.
             warn!("HEVC on this GPU runs largely on the 3D engine (measured ~6x H.264's 3D load); prefer H.264 while gaming");
@@ -491,7 +539,14 @@ impl EncoderSession {
             .collect::<Result<_, _>>()?;
 
         // --- sample pool ----------------------------------------------------
-        let pool = SamplePool::start(device, &settings)?;
+        let pool = SamplePool::start(device, &settings, vendor_id)?;
+
+        let flush = if vendor_id == VENDOR_NVIDIA {
+            // SAFETY: valid device; the context is multithread-protected.
+            Some(unsafe { device.GetImmediateContext() }.ctx("GetImmediateContext")?)
+        } else {
+            None
+        };
 
         // --- outputs + threads ----------------------------------------------
         let Outputs { file, replay } = outputs;
@@ -633,6 +688,8 @@ impl EncoderSession {
             ports,
             origin_qpc,
             stats: SubmitStats::default(),
+            flush,
+            frame_hns: settings.frame_duration_hns(),
             drops,
             _gpu_priority: gpu_priority,
         })
@@ -680,7 +737,11 @@ impl EncoderSession {
     #[inline]
     pub fn submit(&mut self, frame: VideoFrame, present_qpc: i64, paused_ticks: i64) {
         let hns = self.timeline.to_hns(present_qpc, paused_ticks);
-        if mft::set_sample_time(&frame.sample, hns, 1)
+        if let Some(context) = &self.flush {
+            // SAFETY: valid context; only submits queued GPU commands.
+            unsafe { context.Flush() };
+        }
+        if mft::set_sample_time(&frame.sample, hns, self.frame_hns)
             && self
                 .enc_tx
                 .send(EncMsg::Frame(Sendable(frame.sample)))
@@ -889,6 +950,11 @@ fn encoder_loop(
                     });
                     match packet {
                         Ok((data, key, time)) => {
+                            if !config_sent && params.decoder_config(codec).is_none() {
+                                let mut unused = Vec::new();
+                                let header = encoder.sequence_header();
+                                bitstream::annexb_to_mp4(codec, &header, &mut unused, &mut params);
+                            }
                             if !config_sent {
                                 if let Some(cfg) = params.decoder_config(codec) {
                                     let _ = writer.send(WriterMsg::VideoConfig(cfg));

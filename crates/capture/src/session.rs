@@ -21,7 +21,7 @@ use crate::frame::FrameInfo;
 use crate::limiter::FrameLimiter;
 use crate::stats::{Report, Stats};
 use crate::sys::{qpc_frequency, qpc_now, MmcssGuard};
-use crate::topology::{OutputSelector, VENDOR_INTEL};
+use crate::topology::OutputSelector;
 use crate::CaptureError;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
@@ -51,6 +51,8 @@ pub struct CaptureConfig {
     /// to [`FrameSink::on_cursor_shape`], and pointer-only moves count as
     /// new frames.
     pub cursor: bool,
+    /// Accept a display driven by an NVIDIA GPU (it has NVENC).
+    pub allow_nvidia: bool,
 }
 
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
@@ -101,7 +103,7 @@ pub trait FrameSink {
 
 /// Runs the capture loop on the calling thread until `stop` is set (or the
 /// sink says it is finished). Returns totals for the whole run. Only start-up
-/// problems, sink failures and an NVIDIA-owned output are fatal; everything
+/// problems, sink failures and an output on a GPU without NVENC are fatal; everything
 /// else is recovered.
 pub fn run<S: FrameSink>(
     cfg: &CaptureConfig,
@@ -117,7 +119,7 @@ pub fn run<S: FrameSink>(
     };
 
     let freq = qpc_frequency()?;
-    let mut pipeline = Pipeline::open(cfg.output)?;
+    let mut pipeline = Pipeline::open(cfg.output, cfg.allow_nvidia)?;
     pipeline
         .start_duplication()
         .map_err(|source| CaptureError::Windows {
@@ -160,9 +162,9 @@ struct Pipeline {
 
 impl Pipeline {
     /// Fresh enumeration → selection → D3D11 device on the owning adapter.
-    fn open(selector: OutputSelector) -> Result<Self, CaptureError> {
+    fn open(selector: OutputSelector, allow_nvidia: bool) -> Result<Self, CaptureError> {
         let topo = Topology::enumerate()?;
-        let sel = topo.select(selector)?;
+        let sel = topo.select(selector, allow_nvidia)?;
         let a = &topo.adapters()[sel.adapter];
         let o = &a.outputs[sel.output];
         info!(
@@ -174,12 +176,6 @@ impl Pipeline {
             height = o.rect.height(),
             "capture target selected"
         );
-        if a.vendor_id != VENDOR_INTEL {
-            warn!(
-                vendor = a.vendor_name(),
-                "capture adapter is not Intel; Quick Sync will not be available"
-            );
-        }
 
         let (adapter, output) = topo.handles(sel).ok_or(CaptureError::Unexpected(
             "selection does not match enumerated handles",
@@ -466,7 +462,7 @@ impl<S: FrameSink> Session<'_, S> {
         outage.attempts += 1;
 
         if self.pipeline.is_none() {
-            match Pipeline::open(self.cfg.output) {
+            match Pipeline::open(self.cfg.output, self.cfg.allow_nvidia) {
                 Ok(p) => self.pipeline = Some(p),
                 Err(e @ CaptureError::WrongAdapter { .. }) => return Err(e),
                 Err(e) => {

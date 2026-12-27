@@ -18,14 +18,16 @@ Project memory for Claude Code. Read this before every task.
 | dGPU | NVIDIA GeForce 940MX (Optimus) | **No NVENC. Never use it for encoding.** |
 | RAM | 16 GB dual-channel | Replay buffer in RAM is fine (encoded packets only). |
 
-The Intel iGPU drives the display (Optimus). **Capture and encode must run on the Intel adapter.** Always enumerate adapters explicitly and pick the one that owns the output. Never rely on the default adapter.
+The Intel iGPU drives the display (Optimus). **On this laptop capture and encode must run on the Intel adapter.** Always enumerate adapters explicitly and pick the one that owns the output. Never rely on the default adapter.
+
+**Second target (from 2026-12-27): a desktop with a Ryzen 5 5600 (no iGPU), 2x8 GB, and a GTX 1660 Super or RTX 2060.** The NVIDIA card drives the display, runs the game, and encodes with NVENC (H.264 + HEVC, no AV1). An NVIDIA adapter is accepted only if Windows has an NVENC encoder registered (`allow_nvidia`), so the 940MX is still refused.
 
 ## Non-negotiable architecture rules
 
-1. **Zero-copy.** Frames stay in GPU memory from capture until compressed. No CPU readback (`Map` on staging textures) in the hot path, except for explicit debug dumps behind the `--dump-frame <path>` flag (used for nothing else).
+1. **Zero-copy.** Frames stay in GPU memory from capture until compressed. No CPU readback (`Map` on staging textures) in the hot path, except for explicit debug dumps behind the `--dump-frame <path>` flag. *One exception (2026-12-27):* `convert::cursor_is_full_range` reads back one 128x128 test frame when a converter is created, never while recording (see gotchas, NVIDIA pointer).
 2. **Capture:** DXGI Desktop Duplication for displays, Windows.Graphics.Capture for single windows.
 3. **Colour conversion and crop:** `ID3D11VideoProcessor` (fixed-function) for BGRA → NV12 and for region crop via the source rect. **No pixel shaders for conversion or scaling.** Default output = native resolution, no scaling.
-4. **Encode:** Intel Quick Sync hardware MFT driven directly (async MFT; `MFT_MESSAGE_SET_D3D_MANAGER` with `IMFDXGIDeviceManager`) and muxed by our own fragmented-MP4 writer (`encode/mp4.rs`). No Sink Writer, because it loses time with VFR (see gotchas). The user approved this on 2026-12-03. Fastest preset, quality-based rate control, B-frames 0, GOP 2 s. Low-latency mode is **off by default** (config `recording.low_latency`; user decision 2026-12-05, see gotchas).
+4. **Encode:** the hardware MFT of the GPU that owns the display (Intel Quick Sync or NVIDIA NVENC, matched by the `VEN_xxxx` attribute) driven directly (async MFT; `MFT_MESSAGE_SET_D3D_MANAGER` with `IMFDXGIDeviceManager`) and muxed by our own fragmented-MP4 writer (`encode/mp4.rs`). No Sink Writer, because it loses time with VFR (see gotchas). The user approved this on 2026-12-03. Fastest preset, quality-based rate control, B-frames 0, GOP 2 s. Low-latency mode is **off by default** (config `recording.low_latency`; user decision 2026-12-05, see gotchas).
 5. **Skip unchanged frames** (variable frame rate) using Desktop Duplication's `AccumulatedFrames` / dirty rects, capped at the configured fps.
 6. **Audio:** WASAPI loopback + optional mic, AAC via Media Foundation, QPC timestamps for A/V sync.
 7. **Container:** fragmented MP4 (or MKV) so crashes don't corrupt files.
@@ -84,7 +86,7 @@ Inside `capture`: every DXGI/D3D11 `unsafe` call is in `dxgi.rs`, and QPC/MMCSS/
 - Errors: `thiserror` in library crates, `anyhow` in `app`. Never `unwrap()` in the hot path. Prefer explicit recovery.
 - Logging: `tracing` + `tracing-subscriber`; log file in `%APPDATA%\khraycorder\logs`.
 - Format with `cargo fmt`; `cargo clippy -- -D warnings` must pass.
-- UI: native Win32 or similarly light. No Electron, no webview, no always-on GPU UI.
+- UI: native Win32 or similarly light. No Electron, no webview, no always-on GPU UI. The main window is real Win32 controls, custom-drawn on the CPU (`paint.rs`: GDI text, GDI+ shapes). Colours come from the logo; only the record button gets the magenta-violet sweep.
 
 ## Commands
 
@@ -151,6 +153,11 @@ Work one milestone at a time. Each must build, run and be verified before moving
 - **Encoder MFT name:** the Intel MFT publishes no friendly name, only its hardware URL and `VEN_8086`. That's enough to log and verify.
 - **Encoder throughput (measured 2026-12-05, 1366x768 animated desktop at 60 fps):** before these fixes only ~27 of 60 fps reached the file. Three causes. (a) MF's `AllocateSample` took ~30 ms per call while the Intel MFT encoded, so `encode` now owns its input pool (`SamplePool`: 10 NV12 textures each wrapped once in an `IMFSample`; a slot is free when only the pool holds a reference; since 1.0.2 the capture thread picks one itself, see the CPU starvation gotcha). (b) Waiting inside `AcquireNextFrame` holds the D3D11 device lock the encoder needs (`ProcessInput` 46 ms), so the capture loop polls with timeout 0 + 1 ms sleeps, paced to the fps slot, and waits inside DXGI only after 500 ms without frames. (c) Low-latency mode keeps one frame in flight (~30 ms), capping encoding at ~33 fps, so it is off by default. After the fixes: 59.8 fps, all frames encoded, 0 drops, ~1.3% CPU. Frame gaps in the file (`cargo run --release -p mux --example frame_gaps -- <file.mp4> 60`): median 16.67 ms, 6-8 single-refresh gaps (~33 ms) per 23 s, none longer.
 - **Intel 3D engine (measured 2026-12-05, 1366x768, constant 60 changes/s):** a `VideoProcessorBlt` with the cursor as a second stream runs entirely on the 3D engine (5.7%); single-stream BGRA->NV12 runs on the fixed-function videoprocessing engine (0% 3D). So `convert` does pass 1 single-stream for the whole picture, then pass 2 only over the even-aligned patch under the cursor (`geometry::cursor_patch`); checked on synthetic images by `cargo run --release -p convert --example cursor_check` (outside the patch +-1 level, Intel snaps the cursor to even pixels). Pass 2 still costs ~2.5% 3D (fixed per-Blt overhead); it is skipped when the pointer is hidden (usual in fullscreen games). The H.264 MFT itself uses ~3.4% 3D at 60 fps (fewer reference frames: no change). **HEVC uses ~21% 3D** on Kaby Lake: prefer H.264. Totals: our process ~5.2% 3D with cursor, ~3.4% without; DWM adds ~2.2 points for Desktop Duplication.
+
+- **NVENC through Media Foundation (2026-12-27, NOT YET RUN ON REAL HARDWARE):** the dev laptop has no NVENC, so only the vendor selection, the D3D11 conversion on the 940MX and the whole path on Intel are tested. Follows Chromium's handling of the NVIDIA MFT: `Flush()` the D3D11 context before submitting (the MFT may otherwise read an old picture), NV12 pool textures with RENDER_TARGET + SHADER_RESOURCE, nominal sample durations, and SPS/PPS from `MF_MT_MPEG_SEQUENCE_HEADER` when not in-band. First step on the new PC: `khraycorder --test-encoder`.
+- **NVIDIA pointer colours (measured 2026-12-27, 940MX):** in the cursor pass the driver writes the cursor stream in full range (white = luma 255, not 235) whatever colour space is set; everything else is right. `convert` asks the driver once with a tiny test frame and, only if needed, squeezes the cursor image to 16-235. Check any GPU with `cargo run --release -p convert --example color_check -- <adapter>`.
+- **One GPU for game and recorder:** on the desktop, conversion shares the NVIDIA card with the game. If frames drop in heavy games, try `recording.gpu_priority` (off by default).
+- **Custom-drawn controls (2026-12-27):** never compare `PCWSTR`s with `==` (compares addresses; it silently skipped our subclassing). An owner-drawn combo whose WM_DRAWITEM invalidates itself repaints forever: `combo_proc` must own WM_PAINT. After UI changes check that the open window uses 0 CPU when idle.
 
 ## Working style for Claude
 

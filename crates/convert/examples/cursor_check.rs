@@ -2,7 +2,7 @@
 //! content): converts a gradient without and with a half-transparent cursor
 //! and compares the NV12 results.
 //!
-//!     cargo run --release -p convert --example cursor_check
+//!     cargo run --release -p convert --example cursor_check -- [adapter number]
 //!
 //! Intel snaps the odd cursor position to even (NV12) edges, and its blending
 //! path writes a pixel or two past the patch with +-1 rounding differences.
@@ -14,10 +14,12 @@
 use convert::{create_nv12_texture, read_nv12, InputDesc, Rotation, VideoConverter};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 
 const W: usize = 256;
 const H: usize = 128;
@@ -30,11 +32,25 @@ const PATCH: (usize, usize, usize, usize) = (100, 50, 134, 84);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut device = None;
-    // SAFETY: valid out-pointers; default (display) adapter.
+    // Default: the display's adapter. A number picks another one, e.g. the
+    // NVIDIA GPU of a laptop, to check its video processor.
+    let adapter = match std::env::args().nth(1) {
+        // SAFETY: plain factory calls; a bad index is an error.
+        Some(n) => {
+            Some(unsafe { CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters(n.parse::<u32>()?)? })
+        }
+        None => None,
+    };
+    let driver = if adapter.is_some() {
+        D3D_DRIVER_TYPE_UNKNOWN
+    } else {
+        D3D_DRIVER_TYPE_HARDWARE
+    };
+    // SAFETY: valid adapter (or none) and out-pointers.
     unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter.as_ref(),
+            driver,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             Some(&[D3D_FEATURE_LEVEL_11_0]),

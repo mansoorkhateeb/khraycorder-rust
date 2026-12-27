@@ -122,10 +122,13 @@ pub fn attached_outputs(adapters: &[AdapterInfo]) -> impl Iterator<Item = Select
 
 /// Picks the output to capture and the adapter that owns it. On Optimus the
 /// display outputs only enumerate under the Intel adapter, so "the adapter
-/// that owns the output" is the iGPU. Refuses NVIDIA outright.
+/// that owns the output" is the iGPU. An NVIDIA-owned output is fine on a
+/// desktop whose card has NVENC (`allow_nvidia`); without NVENC (940MX) it
+/// means Windows put us on the wrong GPU, and is refused.
 pub fn select(
     adapters: &[AdapterInfo],
     selector: OutputSelector,
+    allow_nvidia: bool,
 ) -> Result<Selection, CaptureError> {
     let found = match selector {
         OutputSelector::Primary => {
@@ -136,7 +139,7 @@ pub fn select(
     let selection = found.ok_or_else(|| CaptureError::OutputNotFound(selector.to_string()))?;
 
     let adapter = &adapters[selection.adapter];
-    if adapter.vendor_id == VENDOR_NVIDIA {
+    if adapter.vendor_id == VENDOR_NVIDIA && !allow_nvidia {
         return Err(CaptureError::WrongAdapter {
             name: adapter.name.clone(),
             vendor_id: adapter.vendor_id,
@@ -203,7 +206,7 @@ mod tests {
     #[test]
     fn optimus_primary_picks_intel() {
         let a = optimus();
-        let s = select(&a, OutputSelector::Primary).unwrap();
+        let s = select(&a, OutputSelector::Primary, false).unwrap();
         assert_eq!(
             s,
             Selection {
@@ -236,7 +239,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            select(&a, OutputSelector::Index(1)).unwrap(),
+            select(&a, OutputSelector::Index(1), false).unwrap(),
             Selection {
                 adapter: 0,
                 output: 2
@@ -248,13 +251,13 @@ mod tests {
     fn out_of_range_index_is_an_error() {
         let a = optimus();
         assert!(matches!(
-            select(&a, OutputSelector::Index(5)),
+            select(&a, OutputSelector::Index(5), false),
             Err(CaptureError::OutputNotFound(_))
         ));
     }
 
     #[test]
-    fn nvidia_owned_output_is_refused() {
+    fn nvidia_owned_output_needs_nvenc() {
         let a = vec![adapter(
             "NVIDIA GeForce 940MX",
             VENDOR_NVIDIA,
@@ -262,9 +265,31 @@ mod tests {
             vec![output(r"\\.\DISPLAY1", 0, 0, true)],
         )];
         assert!(matches!(
-            select(&a, OutputSelector::Primary),
+            select(&a, OutputSelector::Primary, false),
             Err(CaptureError::WrongAdapter { .. })
         ));
+        assert!(select(&a, OutputSelector::Primary, true).is_ok());
+    }
+
+    /// A Ryzen desktop: one NVIDIA card, no integrated GPU.
+    #[test]
+    fn desktop_nvidia_is_selected() {
+        let a = vec![
+            adapter(
+                "NVIDIA GeForce RTX 2060",
+                VENDOR_NVIDIA,
+                false,
+                vec![output(r"\\.\DISPLAY1", 0, 0, true)],
+            ),
+            adapter(
+                "Microsoft Basic Render Driver",
+                VENDOR_MICROSOFT,
+                true,
+                vec![],
+            ),
+        ];
+        let s = select(&a, OutputSelector::Primary, true).unwrap();
+        assert_eq!(a[s.adapter].vendor_id, VENDOR_NVIDIA);
     }
 
     #[test]
@@ -272,7 +297,7 @@ mod tests {
         let mut a = optimus();
         a[0].outputs[0].rect.left = 100;
         assert!(matches!(
-            select(&a, OutputSelector::Primary),
+            select(&a, OutputSelector::Primary, false),
             Err(CaptureError::OutputNotFound(_))
         ));
     }

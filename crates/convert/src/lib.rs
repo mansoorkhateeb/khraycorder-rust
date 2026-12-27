@@ -142,6 +142,9 @@ pub struct VideoConverter {
     pub cursor_errors: u64,
     /// BGRA full-range output (preview) instead of NV12 BT.709 limited.
     rgb_output: bool,
+    /// The driver blends the cursor stream in full range (see
+    /// [`cursor_is_full_range`]); cursor images are squeezed to match.
+    squeeze_cursor: bool,
 }
 
 struct CursorTexture {
@@ -185,7 +188,14 @@ impl VideoConverter {
         input: InputDesc,
         output_size: Option<(u32, u32)>,
     ) -> Result<Self, ConvertError> {
-        Self::with_output(device, input, output_size, false)
+        let mut converter = Self::with_output(device, input, output_size, false)?;
+        if converter.cursor_supported {
+            converter.squeeze_cursor = cursor_is_full_range(device).unwrap_or_else(|e| {
+                warn!(error = %e, "could not check the cursor's colour range");
+                false
+            });
+        }
+        Ok(converter)
     }
 
     /// Same fixed-function path, but writing BGRA (full-range RGB) scaled to
@@ -305,6 +315,7 @@ impl VideoConverter {
             cursor: None,
             cursor_errors: 0,
             rgb_output,
+            squeeze_cursor: false,
         };
         converter.configure();
         converter.set_full_rects();
@@ -342,6 +353,13 @@ impl VideoConverter {
                 "cursor image smaller than its size",
             ));
         }
+        let squeezed;
+        let bgra = if self.squeeze_cursor {
+            squeezed = squeeze_range(bgra);
+            &squeezed
+        } else {
+            bgra
+        };
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -743,7 +761,60 @@ pub fn create_nv12_texture(
     create_texture(device, &desc, "CreateTexture2D (NV12)")
 }
 
-/// DEBUG ONLY (`--dump-frame`): copies one NV12 subresource to the CPU.
+/// Whether this driver ignores the output's limited range for the cursor
+/// stream. NVIDIA's (seen on a 940MX) writes a white pointer as luma 255
+/// instead of 235 although the rest of the picture is right. Asked of the
+/// driver itself, with one tiny white pointer on black, because it may
+/// differ between GPU generations. Runs once, before recording starts.
+fn cursor_is_full_range(device: &ID3D11Device) -> Result<bool, ConvertError> {
+    const SIZE: u32 = 128;
+    const CURSOR: u32 = 32;
+    let input = InputDesc {
+        width: SIZE,
+        height: SIZE,
+        rotation: Rotation::None,
+        crop: None,
+    };
+    let mut probe = VideoConverter::with_output(device, input, None, false)?;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: SIZE,
+        Height: SIZE,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let source = create_texture(device, &desc, "CreateTexture2D (cursor check)")?;
+    let out = create_nv12_texture(device, SIZE, SIZE)?;
+    probe.set_cursor_image(&[255; (CURSOR * CURSOR * 4) as usize], CURSOR, CURSOR)?;
+    let corner = ((SIZE - CURSOR) / 2) as i32;
+    probe.convert(&source, &out, 0, Some((corner, corner)))?;
+    let nv12 = read_nv12(device, &out, 0, SIZE, SIZE)?;
+    let luma = nv12[(SIZE / 2 * SIZE + SIZE / 2) as usize];
+    let full = luma > 245; // 235 is right, 255 is full range
+    info!(white_pointer_luma = luma, full_range = full, "cursor range");
+    Ok(full)
+}
+
+/// Maps full-range colour (0-255) to limited range (16-235); alpha stays.
+fn squeeze_range(bgra: &[u8]) -> Vec<u8> {
+    let squeeze = |c: u8| (16 + (u32::from(c) * 219 + 127) / 255) as u8;
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [squeeze(p[0]), squeeze(p[1]), squeeze(p[2]), p[3]])
+        .collect()
+}
+
+/// Copies one NV12 subresource to the CPU: for `--dump-frame` and the one
+/// check before recording ([`cursor_is_full_range`]), never per frame.
 /// This is the single place CPU readback is allowed. Returns tightly packed
 /// NV12: `width*height` bytes of Y, then `width*height/2` of interleaved UV.
 pub fn read_nv12(
@@ -790,4 +861,17 @@ pub fn read_nv12(
         context.Unmap(&staging, 0);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn squeezes_colour_but_not_alpha() {
+        assert_eq!(
+            squeeze_range(&[0, 128, 255, 255, 255, 0, 0, 0]),
+            [16, 126, 235, 255, 235, 16, 16, 0]
+        );
+    }
 }

@@ -111,8 +111,20 @@ impl Topology {
         &self.info
     }
 
-    pub fn select(&self, selector: OutputSelector) -> Result<Selection, CaptureError> {
-        crate::topology::select(&self.info, selector)
+    pub fn select(
+        &self,
+        selector: OutputSelector,
+        allow_nvidia: bool,
+    ) -> Result<Selection, CaptureError> {
+        crate::topology::select(&self.info, selector, allow_nvidia)
+    }
+
+    /// A device on the selected adapter without capturing (encoder self-test).
+    pub fn create_device(&self, s: Selection) -> Result<D3dDevice, CaptureError> {
+        let (adapter, _) = self.com.get(s.adapter).ok_or(CaptureError::Unexpected(
+            "selection does not match enumerated handles",
+        ))?;
+        D3dDevice::create_on(adapter)
     }
 
     pub(crate) fn handles(&self, s: Selection) -> Option<(&IDXGIAdapter1, &IDXGIOutput)> {

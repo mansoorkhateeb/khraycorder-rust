@@ -30,8 +30,9 @@ It sits in the tray and uses **0% CPU** until you press a hotkey.
 
 - **Zero-copy GPU pipeline**: frames are captured, colour-converted and encoded without ever being
   copied to system memory.
-- **Hardware encoding** on Intel Quick Sync (H.264, or HEVC), fixed-function, so the encode work
-  lands on the GPU's media engine, not the CPU or the 3D engine your game uses.
+- **Hardware encoding** with NVIDIA NVENC or Intel Quick Sync (H.264 or HEVC), whichever GPU drives
+  the display. Both are fixed-function, so the encode work lands on the GPU's media engine, not the
+  CPU or the 3D engine your game uses.
 - **Variable frame rate**: unchanged frames are skipped, so a quiet desktop costs close to nothing
   and makes small files.
 - **Replay buffer**: keeps the last 5-600 seconds in RAM (as compressed video, ~100 MB) and saves them
@@ -42,13 +43,14 @@ It sits in the tray and uses **0% CPU** until you press a hotkey.
 - **Crash-safe files**: fragmented MP4, so a crash or power cut leaves a playable file, never a broken one.
 - **Recovers on its own** from resolution changes, UAC prompts and fullscreen switches without
   stopping the recording.
-- **Plain native UI**: a tray icon that shows the state at a glance, plus a small Win32 window for
-  controls and settings. No GPU-rendered UI runs while you record.
+- **Light native UI**: a tray icon that shows the state at a glance, plus a small dark Win32 window for
+  controls and settings, drawn on the CPU only when something changes. No GPU-rendered UI runs while
+  you record.
 
 <p align="center">
-  <img src="docs/images/main-window.png" alt="Main window, Record tab" width="45%">
+  <img src="docs/images/main-window.png" alt="Main window, Record page" width="45%">
   &nbsp;
-  <img src="docs/images/settings.png" alt="Main window, Video settings tab" width="45%">
+  <img src="docs/images/settings.png" alt="Main window, Video settings page" width="45%">
 </p>
 
 ### Tray icon states
@@ -63,10 +65,26 @@ It sits in the tray and uses **0% CPU** until you press a hotkey.
 ## Requirements
 
 - Windows 10 (1903 or newer) or Windows 11, 64-bit.
-- **An Intel GPU with Quick Sync** driving the display (developed and tested on 7th-gen Core / HD 620), including
-  laptops where an NVIDIA or AMD GPU is the second (Optimus) GPU. khraycorder refuses to fall back to a
-  software encoder, since that would defeat its purpose. If no hardware encoder is found it says so
-  and stops.
+- **A GPU with a hardware encoder driving the display**, either of:
+  - **NVIDIA with NVENC**: GeForce GTX 1650 / 1660, any RTX, and most GTX cards since the 600 series, with
+    the normal GeForce driver. *New, and not yet run on an NVENC card: the development laptop has none.
+    Run `khraycorder --test-encoder` first (below).*
+  - **Intel with Quick Sync** (developed and tested on 7th-gen Core / HD 620), including laptops where an
+    NVIDIA or AMD GPU is the second (Optimus) GPU.
+- AMD encoders are not supported.
+
+khraycorder refuses to fall back to a software encoder, since that would defeat its purpose. If no
+hardware encoder is found it says so and stops.
+
+### Check a new PC first
+
+```powershell
+khraycorder --list            # each GPU, its displays, and the encoders it has
+khraycorder --test-encoder    # encodes 10 s of generated 1080p60 video as H.264 and HEVC
+```
+
+`--test-encoder` prints PASS or FAIL and the speed, records nothing from your screen, and leaves two
+short test files in `%TEMP%` to look at.
 
 ## Install
 
@@ -92,8 +110,8 @@ To start it with Windows, put a shortcut to `khraycorder.exe` in `shell:startup`
 | `Ctrl+Alt+P` | Pause / resume |
 | `Ctrl+Alt+S` | Save the replay buffer |
 
-Hotkeys can be changed on the **Hotkeys** tab. Recordings go to your **Videos** folder by default
-(`khraycorder-YYYYMMDD-HHMMSS.mp4`, replays `replay-….mp4`); the **Video** tab changes the folder.
+Hotkeys can be changed on the **Hotkeys** page. Recordings go to your **Videos** folder by default
+(`khraycorder-YYYYMMDD-HHMMSS.mp4`, replays `replay-….mp4`); the **Video** page changes the folder.
 
 The preview in the window is on while the window is open and turns itself off when recording starts,
 so it never costs anything during a recording (tick *Show preview* to watch anyway). It never runs
@@ -108,7 +126,7 @@ All settings are in the window, and also in `%APPDATA%\khraycorder\config.toml`,
 output_dir = 'D:\Clips'     # default: your Videos folder
 fps = 60                    # frame-rate cap, 1-240
 quality = 70                # 1-100 (higher: sharper, bigger files)
-codec = "h264"              # or "hevc" (heavier on Intel 7th-gen GPUs)
+codec = "h264"              # or "hevc" (smaller files; heavy on Intel 7th-gen GPUs)
 cursor = true
 system_audio = true
 mic = false
@@ -146,15 +164,15 @@ with the details is written there too.
 
 ```
  DXGI Desktop Duplication ─┐
- (or Windows.Graphics.     ├─► D3D11 Video Processor ─► Intel Quick Sync ─► fragmented-MP4 ─► file
+ (or Windows.Graphics.     ├─► D3D11 Video Processor ─► NVENC/Quick Sync ─► fragmented-MP4 ─► file
   Capture for one window)  ┘   BGRA → NV12, crop,       H.264 / HEVC MFT    writer (own)    └► replay ring (RAM)
         GPU texture               pointer overlay         (GPU media engine)
                                   (fixed-function)
  WASAPI loopback + mic ────────────────────────────► AAC (Media Foundation) ──┘
 ```
 
-- Capture and encode run on the Intel adapter that owns the display, chosen explicitly, never the
-  default adapter. That matters on Optimus laptops.
+- Capture and encode run on the GPU that owns the display, chosen explicitly, never the default
+  adapter. That matters on Optimus laptops. On a desktop with one NVIDIA card, that card does it all.
 - Frames stay in GPU memory from capture until they are compressed: no CPU copies, no per-frame
   allocations, no blocking I/O on the capture thread.
 - Colour conversion uses the GPU's fixed-function video processor, not shaders, so it stays off
@@ -164,7 +182,7 @@ with the details is written there too.
 - The replay buffer holds **encoded** packets, never raw frames.
 
 The crates: `capture` (adapters, Desktop Duplication, WGC), `convert` (video processor), `encode`
-(Quick Sync and AAC MFTs, writer thread), `audio` (WASAPI), `mux` (fMP4 writer and replay ring,
+(NVENC, Quick Sync and AAC MFTs, writer thread), `audio` (WASAPI), `mux` (fMP4 writer and replay ring,
 pure Rust), `config` (TOML settings) and `app` (tray, hotkeys, window, CLI).
 
 ## Security and privacy

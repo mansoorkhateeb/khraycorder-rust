@@ -13,7 +13,7 @@ use crate::limiter::FrameLimiter;
 use crate::session::{log_report, FrameSink};
 use crate::stats::{Report, Stats};
 use crate::sys::{qpc_frequency, qpc_now, MmcssGuard};
-use crate::topology::{attached_outputs, OutputSelector, Rotation, VENDOR_INTEL};
+use crate::topology::{attached_outputs, OutputSelector, Rotation};
 use crate::wgc::{self, WgcFrame, WgcNext, WindowCapture};
 use crate::CaptureError;
 
@@ -27,6 +27,8 @@ pub struct WindowCaptureConfig {
     pub fps: u32,
     /// Let WGC draw the mouse pointer into the frames.
     pub cursor: bool,
+    /// Accept a display driven by an NVIDIA GPU (it has NVENC).
+    pub allow_nvidia: bool,
 }
 
 /// Records one window until `stop` is set, the sink is finished, or the
@@ -81,7 +83,7 @@ fn open(cfg: &WindowCaptureConfig) -> Result<(D3dDevice, WindowCapture), Capture
             .position(|s| topo.adapters()[s.adapter].outputs[s.output].name == name)
     });
     let selector = index.map_or(OutputSelector::Primary, OutputSelector::Index);
-    let sel = topo.select(selector)?;
+    let sel = topo.select(selector, cfg.allow_nvidia)?;
     let a = &topo.adapters()[sel.adapter];
     info!(
         adapter = %a.name,
@@ -89,12 +91,6 @@ fn open(cfg: &WindowCaptureConfig) -> Result<(D3dDevice, WindowCapture), Capture
         monitor = monitor.as_deref().unwrap_or("?"),
         "window capture adapter selected"
     );
-    if a.vendor_id != VENDOR_INTEL {
-        warn!(
-            vendor = a.vendor_name(),
-            "capture adapter is not Intel; Quick Sync will not be available"
-        );
-    }
     let (adapter, _) = topo.handles(sel).ok_or(CaptureError::Unexpected(
         "selection does not match enumerated handles",
     ))?;

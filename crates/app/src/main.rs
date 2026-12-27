@@ -3,12 +3,15 @@
 mod audio_thread;
 mod debug_dump;
 mod gpu_pref;
+mod hardware;
 mod hotkey;
 mod icons;
 mod main_window;
+mod paint;
 mod pause;
 mod preview;
 mod recorder;
+mod selftest;
 mod sink;
 mod tray;
 
@@ -41,6 +44,9 @@ OPTIONS:
     --list              List adapters and displays, then exit
     --output <N>        Capture display #N from --list (default: primary)
     --list-windows      List windows that can be recorded, then exit
+    --test-encoder      Check that recording works on this PC: encodes 10 s of
+                        generated 1080p60 video (H.264, then HEVC) on the GPU,
+                        prints the speed, then exits. Captures nothing
     --window <W>        Record one window instead of a display. W is part of its
                         title, #N or a handle (0x...) from --list-windows.
                         Recording stops when the window closes
@@ -48,8 +54,9 @@ OPTIONS:
     --duration <SECS>   Stop after SECS seconds (default: until Ctrl+C)
     --out <PATH>        Output file (default: %USERPROFILE%\\Videos\\khraycorder-<time>.mp4)
     --quality <N>       Encoder quality 1-100 (default: 70)
-    --codec <C>         h264 or hevc (default: h264). Both use Quick Sync, but on
-                        HD 620 HEVC loads the 3D engine ~6x more: prefer h264
+    --codec <C>         h264 or hevc (default: h264). Encoded by the GPU your
+                        monitor is on: NVENC on NVIDIA, Quick Sync on Intel.
+                        On Intel HD 620 HEVC loads the 3D engine ~6x more
     --region <X,Y,W,H>  Record only this part of the display (display pixels,
                         rounded down to even numbers)
     --no-cursor         Don't draw the mouse pointer
@@ -74,6 +81,7 @@ Logs: console and %APPDATA%\\khraycorder\\logs. Set RUST_LOG=debug for more.";
 struct Args {
     list: bool,
     list_windows: bool,
+    test_encoder: bool,
     window: Option<String>,
     output: OutputSelector,
     fps: u32,
@@ -119,6 +127,7 @@ fn parse_args<I: IntoIterator<Item = String>>(
     let mut out = Args {
         list: false,
         list_windows: false,
+        test_encoder: false,
         window: None,
         output: OutputSelector::Primary,
         fps: defaults.fps,
@@ -139,6 +148,7 @@ fn parse_args<I: IntoIterator<Item = String>>(
         match arg.as_str() {
             "--list" => out.list = true,
             "--list-windows" => out.list_windows = true,
+            "--test-encoder" => out.test_encoder = true,
             "--record" => {} // command-line mode (also implied by any option)
             "--window" => out.window = Some(value(&mut it, "--window")?),
             "--output" => {
@@ -274,7 +284,7 @@ static GPU_PREF: std::sync::OnceLock<gpu_pref::GpuPref> = std::sync::OnceLock::n
 fn print_topology(topo: &Topology) {
     let adapters = topo.adapters();
     let numbered: Vec<Selection> = attached_outputs(adapters).collect();
-    let chosen = topo.select(OutputSelector::Primary);
+    let chosen = topo.select(OutputSelector::Primary, hardware::nvenc_available());
 
     for (ai, a) in adapters.iter().enumerate() {
         println!(
@@ -287,6 +297,16 @@ fn print_topology(topo: &Topology) {
             a.shared_system_memory >> 20,
             if a.software { ", software (never used)" } else { "" },
         );
+        if !a.software {
+            let has = |c| encode::has_hardware_encoder(a.vendor_id, c);
+            let yes_no = |b| if b { "yes" } else { "no" };
+            println!(
+                "    {}: H.264 {}, HEVC {}",
+                hardware::encoder_name(a.vendor_id),
+                yes_no(has(encode::Codec::H264)),
+                yes_no(has(encode::Codec::Hevc)),
+            );
+        }
         if a.outputs.is_empty() {
             println!("    (no outputs)");
         }
@@ -379,6 +399,10 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
         return Ok(());
     }
 
+    if args.test_encoder {
+        return selftest::run(args.output, args.quality);
+    }
+
     // Resolve the window now, so a bad name fails before anything starts.
     let window = match &args.window {
         Some(q) => {
@@ -398,11 +422,13 @@ fn real_main(args: Args, cfg: &config::Config) -> Result<()> {
             window: handle,
             fps: args.fps,
             cursor: args.cursor,
+            allow_nvidia: hardware::nvenc_available(),
         }),
         None => recorder::Source::Display(CaptureConfig {
             output: args.output,
             fps: args.fps,
             cursor: args.cursor,
+            allow_nvidia: hardware::nvenc_available(),
         }),
     };
     let output = match &args.dump_frame {
@@ -600,6 +626,7 @@ mod tests {
             Args {
                 list: false,
                 list_windows: false,
+                test_encoder: false,
                 window: None,
                 output: OutputSelector::Primary,
                 fps: 60,
@@ -616,6 +643,7 @@ mod tests {
                 adaptive_fps: true,
             }
         );
+        assert!(parse(&["--test-encoder"]).unwrap().unwrap().test_encoder);
         assert!(parse(&["--gpu-priority"]).unwrap().unwrap().gpu_priority);
     }
 

@@ -9,7 +9,10 @@ Default hotkeys:
   Ctrl+Alt+S  save the replay buffer
 
 Recordings go to your Videos folder. Settings and logs live in
-%APPDATA%\khraycorder. Needs Windows 10 1903+ and an Intel GPU with Quick Sync.
+%APPDATA%\khraycorder. Needs Windows 10 1903+ and a display driven by an NVIDIA GPU with NVENC
+or an Intel GPU with Quick Sync.
+
+New PC? Open a terminal here and run:  khraycorder.exe --test-encoder
 
 No installer, no network access. To uninstall, delete this folder and
 %APPDATA%\khraycorder.

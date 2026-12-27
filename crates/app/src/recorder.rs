@@ -129,6 +129,8 @@ pub struct Recording {
     shared: Arc<Shared>,
     capture: Option<JoinHandle<Result<Report>>>,
     audio: Option<AudioHandle>,
+    /// The file the session started with, to tidy up if it fails at once.
+    first_file: Option<PathBuf>,
 }
 
 impl Recording {
@@ -147,6 +149,7 @@ impl Recording {
         if let Some(p) = &file {
             info!(path = %p.display(), "output file");
         }
+        let first_file = file.clone();
         let shared = Arc::new(Shared {
             pause: PauseClock::default(),
             replay_on: AtomicBool::new(req.replay.is_some()),
@@ -234,6 +237,7 @@ impl Recording {
             shared,
             capture: Some(capture),
             audio,
+            first_file,
         })
     }
 
@@ -371,6 +375,11 @@ impl Recording {
         };
         if let Some(a) = self.audio.take() {
             let _ = a.thread.join();
+        }
+        // Failed before the encoder took over the file (e.g. Windows refuses
+        // capture while the display is off): don't leave it behind, empty.
+        if let (Err(_), Some(p)) = (&totals, &self.first_file) {
+            remove_if_empty(p);
         }
         totals
     }

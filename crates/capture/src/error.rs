@@ -8,9 +8,9 @@ pub enum CaptureError {
     OutputNotFound(String),
 
     #[error(
-        "the selected display is driven by {name} (vendor {vendor_id:#06x}); \
-         capture must run on the adapter that owns the output and never on NVIDIA. \
-         Fix: Windows Settings > Display > Graphics settings, add khraycorder.exe, choose Power saving, \
+        "the selected display is driven by {name} (vendor {vendor_id:#06x}), which has no \
+         hardware video encoder (NVENC) Windows can use. On a desktop: install or update the \
+         NVIDIA driver. On a laptop with two GPUs: Windows Settings > Display > Graphics settings, add khraycorder.exe, choose Power saving, \
          then restart khraycorder"
     )]
     WrongAdapter { name: String, vendor_id: u32 },

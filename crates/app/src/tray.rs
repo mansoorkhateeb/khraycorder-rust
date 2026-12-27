@@ -156,6 +156,10 @@ pub fn run(cfg: config::Config, cfg_path: Option<PathBuf>) -> Result<()> {
     // SAFETY: static string.
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let icons = make_icons()?;
+    // Looked up ahead, so opening the window doesn't wait for it.
+    let _ = std::thread::Builder::new()
+        .name("hardware".into())
+        .spawn(|| info!(encoder = %crate::hardware::detect().summary(), "hardware"));
 
     TRAY.with(|t| {
         *t.borrow_mut() = Some(Tray {
@@ -481,6 +485,7 @@ impl Tray {
                         fps: r.fps,
                         // WGC draws the pointer itself; set when capture starts.
                         cursor: r.cursor,
+                        allow_nvidia: crate::hardware::nvenc_available(),
                     });
                 }
                 None => {
@@ -499,6 +504,7 @@ impl Tray {
             fps: r.fps,
             // Always tracked, so the tray can switch drawing on live.
             cursor: true,
+            allow_nvidia: crate::hardware::nvenc_available(),
         })
     }
 
@@ -1105,6 +1111,8 @@ pub struct UiStatus {
     pub window_exe: String,
     pub window_title: String,
     pub cursor: bool,
+    /// The encoder in use, e.g. `NVENC on NVIDIA GeForce RTX 2060`.
+    pub encoder: String,
 }
 
 pub fn ui_status() -> Option<UiStatus> {
@@ -1130,6 +1138,7 @@ pub fn ui_status() -> Option<UiStatus> {
             window_exe: r.window_exe.clone(),
             window_title: r.window_title.clone(),
             cursor: r.cursor,
+            encoder: crate::hardware::detect().summary(),
         }
     })
 }

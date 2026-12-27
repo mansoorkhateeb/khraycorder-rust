@@ -1,6 +1,6 @@
 //! The main window: recording controls, live status, source picker and
-//! preview on the Record tab; the settings on the other tabs. Plain Win32
-//! controls on the tray's UI thread, created when opened from the tray and
+//! preview on the Record page; the settings on the other pages. Win32
+//! controls, drawn by us on the CPU (`paint.rs`), on the tray's UI thread, created when opened from the tray and
 //! destroyed when closed (nothing is left running).
 //!
 //! Idle rules: the status refreshes once a second, only while the window is
@@ -16,36 +16,42 @@ use std::time::{Duration, Instant};
 use capture::window::WindowInfo;
 use config::{Codec, Config, Hotkey, SourceKind, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use tracing::{info, warn};
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetSysColorBrush, COLOR_BTNFACE, HFONT,
+    BeginPaint, EndPaint, InvalidateRect, SetBkColor, SetTextColor, DRAW_TEXT_FORMAT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_HOTKEY_CLASS, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR,
-    TCIF_TEXT, TCITEMW,
+    GetComboBoxInfo, InitCommonControlsEx, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT,
+    CDIS_SELECTED, CDIS_SHOWKEYBOARDCUES, CDRF_SKIPDEFAULT, COMBOBOXINFO, DRAWITEMSTRUCT,
+    ICC_HOTKEY_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, NMCUSTOMDRAW,
+    NMCUSTOMDRAW_DRAW_STATE_FLAGS, NMHDR, NM_CUSTOMDRAW, ODS_COMBOBOXEDIT, ODS_SELECTED,
 };
-use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
-    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    DefSubclassProc, FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+    SetWindowSubclass, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem, GetSystemMetrics,
-    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsIconic, IsWindowVisible, KillTimer,
-    PeekMessageW, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowPos, SetWindowTextW, ShowWindow, HMENU, MSG, NONCLIENTMETRICSW, PM_NOREMOVE,
-    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SWP_NOZORDER,
-    SW_HIDE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_NOTIFY, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DrawIconEx, GetClientRect, GetDlgCtrlID,
+    GetDlgItem, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, HideCaret,
+    IsDialogMessageW, IsIconic, IsWindowVisible, KillTimer, PeekMessageW, PostMessageW,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW,
+    ShowWindow, DI_NORMAL, HMENU, MSG, PM_NOREMOVE, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
+    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_NCCALCSIZE, WM_NCPAINT, WM_NOTIFY, WM_PAINT,
+    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
+use crate::hardware;
+use crate::paint::{self, Fill, Theme};
 use crate::preview::{Preview, PreviewSource};
 use crate::tray::{self, UiStatus};
 
@@ -69,7 +75,12 @@ const ID_REPLAY_AUTOSTART: i32 = 114;
 const ID_LOW_LATENCY: i32 = 115;
 const ID_GPU_PRIORITY: i32 = 116;
 const ID_ADAPTIVE_FPS: i32 = 117;
-const ID_TAB: i32 = 200;
+/// Labels with their own font or colour; several controls share each.
+const ID_HEADING: i32 = 118;
+const ID_HINT: i32 = 119;
+/// One button per page, in [`Tab::ALL`] order.
+const ID_NAV: i32 = 220;
+const ID_NAV_LAST: i32 = 224;
 const ID_SOURCE: i32 = 201;
 const ID_PREVIEW: i32 = 203;
 const ID_PREVIEW_ON: i32 = 204;
@@ -81,6 +92,8 @@ const ID_REC_STATUS: i32 = 209;
 const ID_OPEN_FOLDER: i32 = 210;
 const ID_REC_KEYS: i32 = 211;
 const ID_PREVIEW_NOTE: i32 = 212;
+const ID_REC_TIME: i32 = 213;
+const ID_REC_FACTS: i32 = 214;
 
 const TIMER_STATUS: usize = 1;
 /// Posted by the tray when its state changed (tray::refresh_icon).
@@ -90,34 +103,37 @@ const WM_UI_REFRESH: u32 = WM_APP + 40;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
-const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
-const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+const WS_GROUP: u32 = 0x0002_0000;
 const BS_DEFPUSHBUTTON: u32 = 0x1;
 const BS_AUTOCHECKBOX: u32 = 0x3;
+const BS_AUTORADIOBUTTON: u32 = 0x9;
 const BS_PUSHLIKE: u32 = 0x1000;
 const ES_AUTOHSCROLL: u32 = 0x80;
 const ES_NUMBER: u32 = 0x2000;
+const EN_SETFOCUS: u32 = 0x100;
+const EN_KILLFOCUS: u32 = 0x200;
+const SS_RIGHT: u32 = 0x2;
 const SS_BLACKRECT: u32 = 0x4;
 const SS_ENDELLIPSIS: u32 = 0x4000;
 const CBS_DROPDOWNLIST: u32 = 0x3;
+const CBS_OWNERDRAWFIXED: u32 = 0x10;
+const CBS_HASSTRINGS: u32 = 0x200;
 const BM_GETCHECK: u32 = 0xF0;
 const BM_SETCHECK: u32 = 0xF1;
 const BN_CLICKED: u32 = 0;
 const CB_ADDSTRING: u32 = 0x143;
 const CB_GETCURSEL: u32 = 0x147;
+const CB_GETLBTEXT: u32 = 0x148;
+const CB_GETLBTEXTLEN: u32 = 0x149;
 const CB_RESETCONTENT: u32 = 0x14B;
 const CB_SETCURSEL: u32 = 0x14E;
 const CBN_SELCHANGE: u32 = 1;
 const CBN_DROPDOWN: u32 = 7;
-const CB_SETDROPPEDWIDTH: u32 = 0x160;
+const CB_SETITEMHEIGHT: u32 = 0x153;
 const WM_SETFONT: u32 = 0x30;
 const HKM_SETHOTKEY: u32 = 0x401;
 const HKM_GETHOTKEY: u32 = 0x402;
 const HKM_SETRULES: u32 = 0x403;
-const TCM_GETCURSEL: u32 = 0x130B;
-const TCM_SETCURSEL: u32 = 0x130C;
-const TCM_INSERTITEMW: u32 = 0x133E;
-const TCN_SELCHANGE: u32 = (-551i32) as u32;
 const WA_INACTIVE: usize = 0;
 // Hotkey control modifier flags (differ from RegisterHotKey's MOD_*).
 const HOTKEYF_SHIFT: u16 = 0x1;
@@ -129,15 +145,38 @@ const HKCOMB_S: usize = 0x2;
 
 const CLASS: PCWSTR = w!("khraycorder-main");
 
-/// Adds a child control: tabs it shows on, class, text, style, ex-style, id,
-/// (x, y, width, height) in 96-DPI units.
-type AddControl<'a> =
-    dyn FnMut(u8, PCWSTR, &str, u32, u32, i32, (i32, i32, i32, i32)) -> Option<HWND> + 'a;
+/// The Win32 control classes the window uses. An enum, because comparing
+/// two `PCWSTR`s compares addresses, not names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Static,
+    Button,
+    Edit,
+    Combo,
+    Hotkey,
+}
+
+impl Class {
+    fn name(self) -> PCWSTR {
+        match self {
+            Class::Static => w!("STATIC"),
+            Class::Button => w!("BUTTON"),
+            Class::Edit => w!("EDIT"),
+            Class::Combo => w!("COMBOBOX"),
+            Class::Hotkey => w!("msctls_hotkey32"),
+        }
+    }
+}
 
 /// Client size and preview box, 96-DPI units.
-const CLIENT_W: i32 = 520;
-const CLIENT_H: i32 = 540;
-const PREVIEW_BOX: (i32, i32, i32, i32) = (16, 80, 488, 274);
+const CLIENT_W: i32 = 744;
+const CLIENT_H: i32 = 544;
+/// The page list on the left, and the page beside it.
+const RAIL_W: i32 = 168;
+const CONTENT_X: i32 = 192;
+const CONTENT_W: i32 = 528;
+/// 16:9.
+const PREVIEW_BOX: (i32, i32, i32, i32) = (CONTENT_X, 64, CONTENT_W, 297);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -331,36 +370,36 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-/// The Record tab's two status lines: what is happening, and the keys.
-/// `size`: the file's size so far; `fps`: frames encoded per second lately.
-fn status_lines(st: &UiStatus, size: Option<u64>, fps: Option<f64>) -> (String, String) {
-    let mut parts: Vec<String> = Vec::new();
-    let head = if st.recording {
-        let t = st.elapsed.map(format_duration).unwrap_or_default();
-        if st.paused {
-            format!("Paused  {t}")
-        } else {
-            format!("Recording  {t}")
-        }
-    } else if st.replay_on {
-        format!("Replay buffer on: keeps the last {} s", st.replay_seconds)
-    } else {
-        "Ready".to_string()
-    };
-    parts.push(head);
-    if st.recording {
-        if let Some(b) = size {
-            parts.push(format_size(b));
-        }
-    }
-    if st.recording || st.replay_on {
-        if let Some(f) = fps {
-            parts.push(format!("{f:.0} fps"));
-        }
-        parts.push(format!("{} dropped", st.dropped));
-    }
-    let line1 = parts.join("   ·   ");
+/// What the Record page says about the session.
+struct Status {
+    /// Recorded time, `00:00` when nothing is being recorded.
+    time: String,
+    state: String,
+    facts: String,
+    keys: String,
+}
 
+/// `size`: the file's size so far; `fps`: frames encoded per second lately.
+fn status(st: &UiStatus, size: Option<u64>, fps: Option<f64>) -> Status {
+    let state = match (st.recording, st.paused, st.replay_on) {
+        (true, true, _) => "Paused".to_string(),
+        (true, false, _) => "Recording".to_string(),
+        (false, _, true) => format!("Replay buffer keeps the last {} s", st.replay_seconds),
+        _ => "Ready".to_string(),
+    };
+    let facts = if st.recording || st.replay_on {
+        let mut facts = Vec::new();
+        facts.extend(size.filter(|_| st.recording).map(format_size));
+        facts.extend(fps.map(|f| format!("{f:.0} fps")));
+        facts.push(match st.dropped {
+            0 => "no dropped frames".to_string(),
+            1 => "1 dropped frame".to_string(),
+            n => format!("{n} dropped frames"),
+        });
+        facts.join(", ")
+    } else {
+        st.encoder.clone()
+    };
     let mut keys = Vec::new();
     if st.recording {
         keys.push(format!("{} stops", st.key_start_stop));
@@ -375,7 +414,12 @@ fn status_lines(st: &UiStatus, size: Option<u64>, fps: Option<f64>) -> (String, 
     if st.replay_on {
         keys.push(format!("{} saves the replay", st.key_save_replay));
     }
-    (line1, keys.join("   ·   "))
+    Status {
+        time: format_duration(st.elapsed.filter(|_| st.recording).unwrap_or_default()),
+        state,
+        facts,
+        keys: keys.join(", "),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -384,8 +428,6 @@ fn status_lines(st: &UiStatus, size: Option<u64>, fps: Option<f64>) -> (String, 
 
 struct Ui {
     hwnd: HWND,
-    font: HFONT,
-    bold: HFONT,
     path: Option<PathBuf>,
     tab: Tab,
     /// Every control with the tabs it shows on (bit per tab).
@@ -447,6 +489,456 @@ fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 fn main_hwnd() -> Option<HWND> {
     let h = MAIN_HWND.with(Cell::get);
     (h != 0).then_some(HWND(h as *mut core::ffi::c_void))
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// What painting needs. Kept apart from [`Ui`]: Windows asks for repaints
+/// while a handler still holds that.
+struct Paint {
+    theme: Theme,
+    /// Frames around the text boxes: pages, control, pixels.
+    fields: Vec<(u8, i32, RECT)>,
+    tab: Tab,
+}
+
+thread_local! {
+    static PAINT: RefCell<Option<Paint>> = const { RefCell::new(None) };
+}
+
+fn with_paint<R>(f: impl FnOnce(&Paint) -> R) -> Option<R> {
+    PAINT.with(|p| p.try_borrow().ok()?.as_ref().map(f))
+}
+
+const CENTER: DRAW_TEXT_FORMAT =
+    DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+const LEFT: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
+    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0,
+);
+
+fn repaint(hwnd: HWND) {
+    // SAFETY: our window or child; only marks it for repainting.
+    let _ = unsafe { InvalidateRect(hwnd, None, BOOL::from(false)) };
+}
+
+fn client_rect(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    // SAFETY: valid out-pointer.
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    rc
+}
+
+fn focused(hwnd: HWND) -> bool {
+    // SAFETY: no preconditions.
+    unsafe { GetFocus() == hwnd }
+}
+
+fn window_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 160];
+    // SAFETY: valid buffer.
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// The window itself: rail, name, the frames of text boxes, and what shows
+/// in place of a preview that is off.
+fn paint_window(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: paired with EndPaint below.
+    let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+    with_paint(|p| {
+        let t = &p.theme;
+        let rc = client_rect(hwnd);
+        paint::buffered(dc, rc, |dc| {
+            paint::fill(dc, rc, paint::INK);
+            let rail = RECT {
+                right: t.px(RAIL_W),
+                ..rc
+            };
+            paint::fill(dc, rail, paint::RAIL);
+            let icon = t.px(32);
+            // SAFETY: valid DC; the icon is shared and stays loaded.
+            unsafe {
+                let _ = DrawIconEx(
+                    dc,
+                    t.px(18),
+                    t.px(22),
+                    tray::window_icon(icon),
+                    icon,
+                    icon,
+                    0,
+                    None,
+                    DI_NORMAL,
+                );
+            }
+            let name = RECT {
+                left: t.px(56),
+                top: t.px(24),
+                right: t.px(RAIL_W),
+                bottom: t.px(52),
+            };
+            paint::text(dc, "khraycorder", name, t.bold, paint::TEXT, LEFT);
+            for (tabs, id, frame) in &p.fields {
+                if tabs & p.tab.bit() != 0 {
+                    let on = child(hwnd, *id).is_some_and(focused);
+                    field(dc, t, *frame, on);
+                }
+            }
+            if p.tab == Tab::Record {
+                let (x, y, w, h) = PREVIEW_BOX;
+                let place = RECT {
+                    left: t.px(x),
+                    top: t.px(y),
+                    right: t.px(x + w),
+                    bottom: t.px(y + h),
+                };
+                paint::fill(dc, place, paint::RAIL);
+                paint::text(dc, "Preview is off", place, t.normal, paint::MUTED, CENTER);
+            }
+        });
+    });
+    // SAFETY: paired with BeginPaint above.
+    let _ = unsafe { EndPaint(hwnd, &ps) };
+}
+
+fn field(dc: HDC, t: &Theme, rc: RECT, focus: bool) {
+    let line = if focus { paint::FOCUS } else { paint::LINE };
+    paint::round_rect(dc, rc, t.px(5), Some(Fill::Solid(paint::FIELD)), Some(line));
+}
+
+/// One line under a switch that needs explaining.
+fn explain(id: i32) -> &'static str {
+    match id {
+        ID_CURSOR => "Shows the pointer in the video",
+        ID_ADAPTIVE_FPS => "Keeps motion even instead of dropping frames at random",
+        ID_LOW_LATENCY => "Not needed for recording, and slows Intel GPUs down",
+        ID_GPU_PRIORITY => "Experimental: fewer dropped frames in heavy games, may cost game fps",
+        ID_SYSAUDIO => "Everything you hear, on its own track",
+        ID_MIC => "Your default microphone, on a separate track",
+        ID_REPLAY_AUTOSTART => {
+            "Always ready to save the last moments, using about 100 MB of memory"
+        }
+        _ => "",
+    }
+}
+
+/// Draws every button, switch and rail item (`NM_CUSTOMDRAW`). They stay
+/// real buttons, so the keyboard and screen readers work as usual.
+fn draw_button(cd: &NMCUSTOMDRAW) {
+    let hwnd = cd.hdr.hwndFrom;
+    let id = cd.hdr.idFrom as i32;
+    let has = |f: NMCUSTOMDRAW_DRAW_STATE_FLAGS| cd.uItemState.0 & f.0 != 0;
+    let (hot, down, off) = (has(CDIS_HOT), has(CDIS_SELECTED), has(CDIS_DISABLED));
+    let ring = has(CDIS_FOCUS) && has(CDIS_SHOWKEYBOARDCUES);
+    // SAFETY: our button; a plain query.
+    let checked = unsafe { SendMessageW(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)) }.0 == 1;
+    let rc = client_rect(hwnd);
+    let label = window_text(hwnd);
+    with_paint(|p| {
+        let t = &p.theme;
+        paint::buffered(cd.hdc, rc, |dc| match id {
+            ID_NAV..=ID_NAV_LAST => {
+                paint::fill(dc, rc, paint::RAIL);
+                let back = match (checked, hot) {
+                    (true, _) => Some(paint::FIELD),
+                    (false, true) => Some(paint::INK),
+                    _ => None,
+                };
+                if let Some(c) = back {
+                    paint::round_rect(dc, rc, t.px(5), Some(Fill::Solid(c)), None);
+                }
+                if checked {
+                    let mark = RECT {
+                        left: t.px(8),
+                        top: t.px(10),
+                        right: t.px(17),
+                        bottom: rc.bottom - t.px(10),
+                    };
+                    paint::slash_mark(dc, mark, Fill::Solid(paint::FOCUS));
+                }
+                let color = if checked || hot {
+                    paint::TEXT
+                } else {
+                    paint::MUTED
+                };
+                let place = RECT {
+                    left: t.px(26),
+                    ..rc
+                };
+                paint::text(dc, &label, place, t.normal, color, LEFT);
+                focus_ring(dc, t, rc, ring);
+            }
+            ID_RECORD => {
+                paint::fill(dc, rc, paint::INK);
+                let recording = label.starts_with("Stop");
+                let shade = if down {
+                    0
+                } else if hot {
+                    14
+                } else {
+                    0
+                };
+                let light = |c| paint::mix(c, 0xFF_FF_FF, shade);
+                // Recording: the sweep gives way to plain stop.
+                let sweep = if recording {
+                    Fill::Solid(if hot { paint::LINE } else { paint::FIELD_HOT })
+                } else {
+                    Fill::Sweep(light(paint::MAGENTA), light(paint::VIOLET))
+                };
+                let edge = ring.then_some(paint::TEXT);
+                paint::slashed_bar(dc, rc, t.px(5), t.px(8), sweep, edge);
+                let size = t.px(12);
+                let y = (rc.top + rc.bottom - size) / 2;
+                let dot = RECT {
+                    left: t.px(20),
+                    top: y,
+                    right: t.px(20) + size,
+                    bottom: y + size,
+                };
+                let radius = if recording { t.px(2) } else { size / 2 };
+                paint::round_rect(dc, dot, radius, Some(Fill::Solid(0xFF_FF_FF)), None);
+                let place = RECT {
+                    left: t.px(44),
+                    ..rc
+                };
+                paint::text(dc, &label, place, t.bold, 0xFF_FF_FF, LEFT);
+            }
+            ID_PREVIEW_ON => {
+                paint::fill(dc, rc, paint::INK);
+                let pill = RECT {
+                    left: t.px(1),
+                    top: t.px(4),
+                    right: t.px(35),
+                    bottom: t.px(22),
+                };
+                paint::switch(dc, pill, checked, hot);
+                let place = RECT {
+                    left: t.px(44),
+                    ..rc
+                };
+                paint::text(dc, &label, place, t.normal, paint::TEXT, LEFT);
+                focus_ring(dc, t, rc, ring);
+            }
+            ID_CURSOR | ID_ADAPTIVE_FPS | ID_LOW_LATENCY | ID_GPU_PRIORITY | ID_SYSAUDIO
+            | ID_MIC | ID_REPLAY_AUTOSTART => {
+                paint::fill(dc, rc, paint::INK);
+                let pill = RECT {
+                    left: rc.right - t.px(44),
+                    top: t.px(14),
+                    right: rc.right - t.px(4),
+                    bottom: t.px(35),
+                };
+                paint::switch(dc, pill, checked, hot);
+                let place = RECT {
+                    left: t.px(1),
+                    top: t.px(5),
+                    right: rc.right - t.px(56),
+                    bottom: t.px(26),
+                };
+                paint::text(dc, &label, place, t.normal, paint::TEXT, LEFT);
+                let below = RECT {
+                    top: t.px(26),
+                    bottom: t.px(44),
+                    ..place
+                };
+                paint::text(dc, explain(id), below, t.small, paint::MUTED, LEFT);
+                focus_ring(dc, t, rc, ring);
+            }
+            _ => {
+                paint::fill(dc, rc, paint::INK);
+                // The replay buffer button stays lit while the buffer runs.
+                let lit = id == IDOK || checked;
+                let back = match (off, lit, hot || down) {
+                    (true, ..) => paint::INK,
+                    (_, true, false) => paint::VIOLET,
+                    (_, true, true) => paint::mix(paint::VIOLET, 0xFF_FF_FF, 12),
+                    (_, false, false) => paint::FIELD,
+                    (_, false, true) => paint::FIELD_HOT,
+                };
+                let line = match (ring, off || !lit) {
+                    (true, _) => Some(paint::TEXT),
+                    (false, true) => Some(if off { paint::FIELD_HOT } else { paint::LINE }),
+                    _ => None,
+                };
+                paint::round_rect(dc, rc, t.px(5), Some(Fill::Solid(back)), line);
+                let color = if off { paint::DISABLED } else { paint::TEXT };
+                paint::text(dc, &label, rc, t.normal, color, CENTER);
+            }
+        });
+    });
+}
+
+fn focus_ring(dc: HDC, t: &Theme, rc: RECT, on: bool) {
+    if on {
+        paint::round_rect(dc, rc, t.px(5), None, Some(paint::FOCUS));
+    }
+}
+
+/// One entry of an open drop-down list.
+fn draw_list_item(d: &DRAWITEMSTRUCT) {
+    if d.itemState.0 & ODS_COMBOBOXEDIT.0 != 0 {
+        repaint(d.hwndItem); // the closed box is ours to draw
+        return;
+    }
+    let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
+    let label = list_text(d.hwndItem, d.itemID as usize);
+    with_paint(|p| {
+        let t = &p.theme;
+        let back = if selected {
+            paint::VIOLET
+        } else {
+            paint::FIELD
+        };
+        paint::fill(d.hDC, d.rcItem, back);
+        let place = RECT {
+            left: d.rcItem.left + t.px(10),
+            right: d.rcItem.right - t.px(6),
+            ..d.rcItem
+        };
+        paint::text(d.hDC, &label, place, t.normal, paint::TEXT, LEFT);
+    });
+}
+
+fn list_text(combo: HWND, index: usize) -> String {
+    // SAFETY: our combo box; the buffer has the length it reports, plus NUL.
+    unsafe {
+        let len = SendMessageW(combo, CB_GETLBTEXTLEN, WPARAM(index), LPARAM(0)).0;
+        let Ok(len) = usize::try_from(len) else {
+            return String::new(); // nothing selected
+        };
+        let mut buf = vec![0u16; len + 1];
+        SendMessageW(
+            combo,
+            CB_GETLBTEXT,
+            WPARAM(index),
+            LPARAM(buf.as_mut_ptr() as isize),
+        );
+        String::from_utf16_lossy(&buf[..len])
+    }
+}
+
+/// Paints a whole control: `draw` gets a buffered DC and its rectangle.
+fn paint_control(hwnd: HWND, draw: impl FnOnce(HDC, &Theme, RECT)) {
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: paired with EndPaint below.
+    let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let rc = client_rect(hwnd);
+    with_paint(|p| {
+        paint::buffered(dc, rc, |dc| {
+            paint::fill(dc, rc, paint::INK);
+            draw(dc, &p.theme, rc);
+        });
+    });
+    // SAFETY: paired with BeginPaint above.
+    let _ = unsafe { EndPaint(hwnd, &ps) };
+}
+
+/// A drop-down list's closed box.
+unsafe extern "system" fn combo_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let sel = SendMessageW(hwnd, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+            let label = usize::try_from(sel).map_or(String::new(), |i| list_text(hwnd, i));
+            paint_control(hwnd, |dc, t, rc| {
+                field(dc, t, rc, focused(hwnd));
+                let arrow = RECT {
+                    left: rc.right - t.px(30),
+                    ..rc
+                };
+                paint::chevron(dc, arrow, t.px(4), paint::MUTED);
+                let place = RECT {
+                    left: t.px(11),
+                    right: arrow.left,
+                    ..rc
+                };
+                paint::text(dc, &label, place, t.normal, paint::TEXT, LEFT);
+            });
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// A hotkey box: Windows' control handles the keys, this draws it.
+unsafe extern "system" fn hotkey_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let value = SendMessageW(hwnd, HKM_GETHOTKEY, WPARAM(0), LPARAM(0)).0 as u16;
+            let focus = focused(hwnd);
+            let (label, color) = match from_control(value) {
+                Some(h) => (h.to_string(), paint::TEXT),
+                None if focus => ("Press the keys".into(), paint::MUTED),
+                None => ("Not set".into(), paint::MUTED),
+            };
+            paint_control(hwnd, |dc, t, rc| {
+                field(dc, t, rc, focus);
+                let place = RECT {
+                    left: t.px(11),
+                    ..rc
+                };
+                paint::text(dc, &label, place, t.normal, color, LEFT);
+            });
+            LRESULT(0)
+        }
+        // Without the control's own border: the frame above replaces it.
+        WM_NCCALCSIZE | WM_NCPAINT => LRESULT(0),
+        WM_ERASEBKGND => LRESULT(1),
+        _ => {
+            let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if msg == WM_SETFOCUS {
+                let _ = HideCaret(hwnd); // it would blink over our text
+            }
+            if matches!(
+                msg,
+                WM_SETFOCUS | WM_KILLFOCUS | WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+            ) {
+                repaint(hwnd);
+            }
+            r
+        }
+    }
+}
+
+/// Text and background of labels, text boxes and open lists.
+fn control_colors(msg: u32, dc: HDC, control: HWND) -> LRESULT {
+    // SAFETY: valid control handle from Windows.
+    let id = unsafe { GetDlgCtrlID(control) };
+    let muted = matches!(
+        id,
+        ID_HINT | ID_PREVIEW_NOTE | ID_REC_FACTS | ID_REC_KEYS | ID_STATUS
+    );
+    with_paint(|p| {
+        let (text, back, brush) = if msg == WM_CTLCOLORSTATIC {
+            let c = if muted { paint::MUTED } else { paint::TEXT };
+            (c, paint::INK, p.theme.ink)
+        } else {
+            (paint::TEXT, paint::FIELD, p.theme.field)
+        };
+        // SAFETY: the DC Windows passed for this control.
+        unsafe {
+            SetTextColor(dc, paint::colorref(text));
+            SetBkColor(dc, paint::colorref(back));
+        }
+        LRESULT(brush.0 as isize)
+    })
+    .unwrap_or_default()
 }
 
 fn run_effects(effects: Vec<Effect>) {
@@ -552,7 +1044,7 @@ fn create(cfg: &Config, path: Option<PathBuf>, tab: Tab) -> windows::core::Resul
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_HOTKEY_CLASS | ICC_TAB_CLASSES,
+            dwICC: ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
         let instance = GetModuleHandleW(None)?;
@@ -561,7 +1053,6 @@ fn create(cfg: &Config, path: Option<PathBuf>, tab: Tab) -> windows::core::Resul
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
-            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
             hIcon: crate::tray::window_icon(GetSystemMetrics(SM_CXICON)),
             hIconSm: crate::tray::window_icon(GetSystemMetrics(SM_CXSMICON)),
             ..Default::default()
@@ -569,7 +1060,7 @@ fn create(cfg: &Config, path: Option<PathBuf>, tab: Tab) -> windows::core::Resul
         // Fails harmlessly if already registered (second open).
         RegisterClassExW(&class);
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
@@ -584,6 +1075,8 @@ fn create(cfg: &Config, path: Option<PathBuf>, tab: Tab) -> windows::core::Resul
             instance,
             None,
         )?;
+
+        paint::dark_title_bar(hwnd);
 
         // Size and controls in DPI-scaled units.
         let dpi = GetDpiForWindow(hwnd).max(96);
@@ -607,21 +1100,33 @@ fn create(cfg: &Config, path: Option<PathBuf>, tab: Tab) -> windows::core::Resul
             SWP_NOZORDER,
         );
 
-        let font = message_font(dpi, false);
-        let bold = message_font(dpi, true);
+        let theme = Theme::new(dpi);
         let mut controls: Vec<(u8, HWND)> = Vec::new();
+        let mut fields: Vec<(u8, i32, RECT)> = Vec::new();
         let mut add = |tabs: u8,
-                       class: PCWSTR,
+                       class: Class,
                        text: &str,
                        style: u32,
-                       ex: u32,
                        id: i32,
                        (x, y, w_, h): (i32, i32, i32, i32)|
          -> Option<HWND> {
+            // A text box sits inside the frame the window paints around it.
+            let (x, y, w_, h) = if class == Class::Edit {
+                let frame = RECT {
+                    left: s(x),
+                    top: s(y),
+                    right: s(x + w_),
+                    bottom: s(y + h),
+                };
+                fields.push((tabs, id, frame));
+                (x + 10, y + 7, w_ - 20, h - 14)
+            } else {
+                (x, y, w_, h)
+            };
             let text = HSTRING::from(text);
             let c = CreateWindowExW(
-                WINDOW_EX_STYLE(ex),
-                class,
+                WINDOW_EX_STYLE(0),
+                class.name(),
                 &text,
                 WINDOW_STYLE(WS_CHILD | style),
                 s(x),
@@ -634,7 +1139,36 @@ fn create(cfg: &Config, path: Option<PathBuf>, tab: Tab) -> windows::core::Resul
                 None,
             )
             .ok()?;
+            let font = match id {
+                ID_REC_TIME => theme.timer,
+                ID_REC_STATUS => theme.bold,
+                ID_HEADING => theme.title,
+                ID_HINT => theme.small,
+                _ => theme.normal,
+            };
             SendMessageW(c, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            if class == Class::Combo {
+                // The closed box is 34 units high; Windows adds the borders.
+                SendMessageW(
+                    c,
+                    CB_SETITEMHEIGHT,
+                    WPARAM(usize::MAX),
+                    LPARAM(s(28) as isize),
+                );
+                SendMessageW(c, CB_SETITEMHEIGHT, WPARAM(0), LPARAM(s(28) as isize));
+                let _ = SetWindowSubclass(c, Some(combo_proc), 1, 0);
+                let mut info = COMBOBOXINFO {
+                    cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetComboBoxInfo(c, &mut info).is_ok() {
+                    paint::dark_scrollbar(info.hwndList);
+                }
+            } else if class == Class::Hotkey {
+                let _ = SetWindowSubclass(c, Some(hotkey_proc), 1, 0);
+                let same = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED;
+                let _ = SetWindowPos(c, HWND::default(), 0, 0, 0, 0, same);
+            }
             controls.push((tabs, c));
             Some(c)
         };
@@ -644,378 +1178,356 @@ fn create(cfg: &Config, path: Option<PathBuf>, tab: Tab) -> windows::core::Resul
         let audio = Tab::Audio.bit();
         let replay = Tab::Replay.bit();
         let hk = Tab::Hotkeys.bit();
-        let label = |add: &mut AddControl, tabs: u8, text: &str, y: i32| {
-            add(tabs, w!("STATIC"), text, 0, 0, 0, (16, y + 4, 150, 20));
-        };
+        let push = WS_TABSTOP;
+        let toggle = WS_TABSTOP | BS_AUTOCHECKBOX;
+        let list = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS;
+        const X: i32 = CONTENT_X;
+        const W: i32 = CONTENT_W;
 
-        // Tabs: a strip at the top; the pages are drawn on the window itself.
-        if let Some(t) = add(
-            all,
-            w!("SysTabControl32"),
-            "",
-            WS_TABSTOP | WS_CLIPSIBLINGS,
-            0,
-            ID_TAB,
-            (8, 8, CLIENT_W - 16, 28),
-        ) {
-            for (i, tb) in Tab::ALL.iter().enumerate() {
-                let mut text: Vec<u16> = tb.label().encode_utf16().chain([0]).collect();
-                let item = TCITEMW {
-                    mask: TCIF_TEXT,
-                    pszText: PWSTR(text.as_mut_ptr()),
-                    ..Default::default()
-                };
-                SendMessageW(
-                    t,
-                    TCM_INSERTITEMW,
-                    WPARAM(i),
-                    LPARAM(&item as *const TCITEMW as isize),
-                );
-            }
+        // --- Rail: one radio button per page (arrow keys move between them) ---
+        for (i, tab) in Tab::ALL.iter().enumerate() {
+            let group = if i == 0 { WS_GROUP | WS_TABSTOP } else { 0 };
+            add(
+                all,
+                Class::Button,
+                tab.label(),
+                BS_AUTORADIOBUTTON | BS_PUSHLIKE | group,
+                ID_NAV + i as i32,
+                (12, 76 + i as i32 * 40, RAIL_W - 24, 36),
+            );
         }
 
-        // --- Record tab ---
-        label(&mut add, rec, "Record", 44);
-        if let Some(c) = add(
-            rec,
-            w!("COMBOBOX"),
-            "",
-            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-            0,
-            ID_SOURCE,
-            (80, 44, 424, 300),
-        ) {
-            SendMessageW(c, CB_SETDROPPEDWIDTH, WPARAM(s(424) as usize), LPARAM(0));
-        }
+        // --- Record page ---
         add(
             rec,
-            w!("STATIC"),
+            Class::Combo,
+            "",
+            list | WS_GROUP,
+            ID_SOURCE,
+            (X, 20, W, 340),
+        );
+        add(
+            rec,
+            Class::Static,
             "",
             SS_BLACKRECT,
-            0,
             ID_PREVIEW,
             PREVIEW_BOX,
         );
         add(
             rec,
-            w!("BUTTON"),
+            Class::Button,
             "Show preview",
-            WS_TABSTOP | BS_AUTOCHECKBOX,
-            0,
+            toggle,
             ID_PREVIEW_ON,
-            (16, 360, 130, 22),
+            (X, 370, 150, 26),
         );
         add(
             rec,
-            w!("STATIC"),
-            "Turns off while recording (turn it back on if you like).",
-            SS_ENDELLIPSIS,
-            0,
+            Class::Static,
+            "",
+            SS_ENDELLIPSIS | SS_RIGHT,
             ID_PREVIEW_NOTE,
-            (150, 363, 354, 20),
+            (X + 160, 374, W - 160, 20),
         );
         add(
             rec,
-            w!("BUTTON"),
-            "Start recording",
-            WS_TABSTOP,
+            Class::Static,
+            "00:00",
             0,
-            ID_RECORD,
-            (16, 394, 160, 34),
+            ID_REC_TIME,
+            (X - 2, 398, 170, 50),
         );
         add(
             rec,
-            w!("BUTTON"),
-            "Pause",
-            WS_TABSTOP,
-            0,
-            ID_PAUSE,
-            (184, 394, 100, 34),
-        );
-        add(
-            rec,
-            w!("BUTTON"),
-            "Replay buffer",
-            WS_TABSTOP | BS_AUTOCHECKBOX | BS_PUSHLIKE,
-            0,
-            ID_REPLAY,
-            (292, 394, 110, 34),
-        );
-        add(
-            rec,
-            w!("BUTTON"),
-            "Save replay",
-            WS_TABSTOP,
-            0,
-            ID_SAVE_REPLAY,
-            (410, 394, 94, 34),
-        );
-        if let Some(c) = add(
-            rec,
-            w!("STATIC"),
+            Class::Static,
             "Ready",
             SS_ENDELLIPSIS,
-            0,
             ID_REC_STATUS,
-            (16, 442, 488, 22),
-        ) {
-            SendMessageW(c, WM_SETFONT, WPARAM(bold.0 as usize), LPARAM(1));
-        }
+            (X + 178, 405, W - 178, 20),
+        );
         add(
             rec,
-            w!("STATIC"),
+            Class::Static,
             "",
             SS_ENDELLIPSIS,
-            0,
-            ID_REC_KEYS,
-            (16, 466, 488, 20),
+            ID_REC_FACTS,
+            (X + 178, 425, W - 178, 20),
         );
         add(
             rec,
-            w!("BUTTON"),
-            "Open recordings folder",
-            WS_TABSTOP,
-            0,
+            Class::Button,
+            "Start recording",
+            push,
+            ID_RECORD,
+            (X, 456, 204, 44),
+        );
+        add(
+            rec,
+            Class::Button,
+            "Pause",
+            push,
+            ID_PAUSE,
+            (X + 212, 456, 84, 44),
+        );
+        add(
+            rec,
+            Class::Button,
+            "Replay buffer",
+            toggle | BS_PUSHLIKE,
+            ID_REPLAY,
+            (X + 304, 456, 118, 44),
+        );
+        add(
+            rec,
+            Class::Button,
+            "Save replay",
+            push,
+            ID_SAVE_REPLAY,
+            (X + 430, 456, 98, 44),
+        );
+        add(
+            rec,
+            Class::Static,
+            "",
+            SS_ENDELLIPSIS,
+            ID_REC_KEYS,
+            (X, 512, 370, 20),
+        );
+        add(
+            rec,
+            Class::Button,
+            "Open recordings",
+            push,
             ID_OPEN_FOLDER,
-            (16, 500, 180, 28),
+            (X + W - 130, 507, 130, 28),
         );
 
-        // --- Video tab ---
+        // --- Video page ---
         let r = &cfg.recording;
-        let mut y = 52;
-        label(&mut add, video, "Recordings folder", y);
         let folder = r
             .output_dir
             .as_ref()
             .map_or_else(String::new, |p| p.display().to_string());
+        let number = WS_TABSTOP | ES_NUMBER;
+        add(video, Class::Static, "Video", 0, ID_HEADING, (X, 16, W, 32));
         add(
             video,
-            w!("EDIT"),
+            Class::Static,
+            "Recordings folder",
+            0,
+            0,
+            (X, 58, W, 20),
+        );
+        add(
+            video,
+            Class::Edit,
             &folder,
-            WS_TABSTOP | ES_AUTOHSCROLL,
-            WS_EX_CLIENTEDGE,
+            WS_TABSTOP | WS_GROUP | ES_AUTOHSCROLL,
             ID_FOLDER,
-            (170, y, 250, 24),
+            (X, 80, W - 98, 34),
         );
         add(
             video,
-            w!("BUTTON"),
+            Class::Button,
             "Browse…",
-            WS_TABSTOP,
-            0,
+            push,
             ID_BROWSE,
-            (426, y, 78, 24),
+            (X + W - 90, 80, 90, 34),
         );
-        y += 24;
         add(
             video,
-            w!("STATIC"),
-            "Empty = your Videos folder",
+            Class::Static,
+            "Leave empty to use your Videos folder",
             0,
-            0,
-            0,
-            (170, y + 4, 300, 20),
+            ID_HINT,
+            (X, 118, W, 18),
         );
-        y += 32;
-        label(&mut add, video, "Frame rate cap", y);
+        for (x, w_, text) in [
+            (0, 120, "Frame rate"),
+            (136, 120, "Quality"),
+            (272, 256, "Codec"),
+        ] {
+            add(video, Class::Static, text, 0, 0, (X + x, 146, w_, 20));
+        }
         add(
             video,
-            w!("EDIT"),
+            Class::Edit,
             &r.fps.to_string(),
-            WS_TABSTOP | ES_NUMBER,
-            WS_EX_CLIENTEDGE,
+            number,
             ID_FPS,
-            (170, y, 60, 24),
+            (X, 168, 120, 34),
         );
         add(
             video,
-            w!("STATIC"),
-            "fps (1-240)",
-            0,
-            0,
-            0,
-            (238, y + 4, 200, 20),
-        );
-        y += 32;
-        label(&mut add, video, "Quality", y);
-        add(
-            video,
-            w!("EDIT"),
+            Class::Edit,
             &r.quality.to_string(),
-            WS_TABSTOP | ES_NUMBER,
-            WS_EX_CLIENTEDGE,
+            number,
             ID_QUALITY,
-            (170, y, 60, 24),
+            (X + 136, 168, 120, 34),
         );
         add(
             video,
-            w!("STATIC"),
-            "1-100 (higher: sharper, bigger files)",
-            0,
-            0,
-            0,
-            (238, y + 4, 266, 20),
-        );
-        y += 32;
-        label(&mut add, video, "Codec", y);
-        add(
-            video,
-            w!("COMBOBOX"),
+            Class::Combo,
             "",
-            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-            0,
+            list,
             ID_CODEC,
-            (170, y, 250, 200),
+            (X + 272, 168, 256, 200),
         );
-        y += 36;
         add(
             video,
-            w!("BUTTON"),
-            "Draw the mouse pointer",
-            WS_TABSTOP | BS_AUTOCHECKBOX,
+            Class::Static,
+            "Up to 240 fps",
             0,
-            ID_CURSOR,
-            (170, y, 330, 22),
+            ID_HINT,
+            (X, 206, 130, 18),
         );
-        y += 26;
         add(
             video,
-            w!("BUTTON"),
-            "Low-latency encoder (can limit to ~33 fps)",
-            WS_TABSTOP | BS_AUTOCHECKBOX,
+            Class::Static,
+            "100 is the sharpest",
             0,
-            ID_LOW_LATENCY,
-            (170, y, 330, 22),
+            ID_HINT,
+            (X + 136, 206, 130, 18),
         );
-        y += 26;
-        add(
-            video,
-            w!("BUTTON"),
-            "Raise GPU priority while recording (experimental)",
-            WS_TABSTOP | BS_AUTOCHECKBOX,
-            0,
-            ID_GPU_PRIORITY,
-            (170, y, 334, 22),
-        );
-        y += 26;
-        add(
-            video,
-            w!("BUTTON"),
-            "Lower the frame rate when the encoder falls behind",
-            WS_TABSTOP | BS_AUTOCHECKBOX,
-            0,
-            ID_ADAPTIVE_FPS,
-            (170, y, 334, 22),
-        );
+        for (i, (id, text)) in [
+            (ID_CURSOR, "Draw the mouse pointer"),
+            (
+                ID_ADAPTIVE_FPS,
+                "Lower the frame rate when the encoder falls behind",
+            ),
+            (ID_LOW_LATENCY, "Low-latency encoding"),
+            (ID_GPU_PRIORITY, "Raise GPU priority while recording"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            add(
+                video,
+                Class::Button,
+                text,
+                toggle,
+                id,
+                (X, 236 + i as i32 * 54, W, 50),
+            );
+        }
 
-        // --- Audio tab ---
+        // --- Audio page ---
+        add(audio, Class::Static, "Audio", 0, ID_HEADING, (X, 16, W, 32));
         add(
             audio,
-            w!("BUTTON"),
-            "Record system audio (what you hear)",
-            WS_TABSTOP | BS_AUTOCHECKBOX,
-            0,
+            Class::Button,
+            "System audio",
+            toggle | WS_GROUP,
             ID_SYSAUDIO,
-            (16, 52, 400, 22),
+            (X, 60, W, 50),
         );
         add(
             audio,
-            w!("BUTTON"),
-            "Record the microphone",
-            WS_TABSTOP | BS_AUTOCHECKBOX,
-            0,
+            Class::Button,
+            "Microphone",
+            toggle,
             ID_MIC,
-            (16, 78, 400, 22),
+            (X, 114, W, 50),
         );
 
-        // --- Replay tab ---
-        label(&mut add, replay, "Replay length", 52);
+        // --- Replay page ---
         add(
             replay,
-            w!("EDIT"),
+            Class::Static,
+            "Replay buffer",
+            0,
+            ID_HEADING,
+            (X, 16, W, 32),
+        );
+        add(
+            replay,
+            Class::Static,
+            "Length in seconds",
+            0,
+            0,
+            (X, 58, W, 20),
+        );
+        add(
+            replay,
+            Class::Edit,
             &cfg.replay.seconds.to_string(),
-            WS_TABSTOP | ES_NUMBER,
-            WS_EX_CLIENTEDGE,
+            number | WS_GROUP,
             ID_REPLAY_SECONDS,
-            (170, 52, 60, 24),
+            (X, 80, 120, 34),
         );
         add(
             replay,
-            w!("STATIC"),
-            "seconds saved by the replay hotkey",
+            Class::Static,
+            "How far back a saved replay goes, from 5 to 600",
             0,
-            0,
-            0,
-            (238, 56, 266, 20),
+            ID_HINT,
+            (X, 118, W, 18),
         );
         add(
             replay,
-            w!("BUTTON"),
-            "Start the replay buffer with the tray",
-            WS_TABSTOP | BS_AUTOCHECKBOX,
-            0,
+            Class::Button,
+            "Start with khraycorder",
+            toggle,
             ID_REPLAY_AUTOSTART,
-            (170, 84, 330, 22),
+            (X, 146, W, 50),
         );
 
-        // --- Hotkeys tab ---
+        // --- Hotkeys page ---
+        add(hk, Class::Static, "Hotkeys", 0, ID_HEADING, (X, 16, W, 32));
         add(
             hk,
-            w!("STATIC"),
-            "Click a box, then press the keys. Hotkeys are paused while this tab is open.",
+            Class::Static,
+            "Click a box and press the keys. Hotkeys are paused while this page is open.",
             0,
             0,
-            0,
-            (16, 52, 488, 36),
+            (X, 54, W, 20),
         );
         for (i, (text, id)) in [
-            ("Start / stop", ID_HK_START),
-            ("Pause / resume", ID_HK_PAUSE),
+            ("Start or stop recording", ID_HK_START),
+            ("Pause or resume", ID_HK_PAUSE),
             ("Save replay", ID_HK_REPLAY),
         ]
         .into_iter()
         .enumerate()
         {
-            let y = 96 + i as i32 * 32;
-            label(&mut add, hk, text, y);
+            let y = 92 + i as i32 * 46;
+            add(hk, Class::Static, text, 0, 0, (X, y + 7, 200, 20));
             add(
                 hk,
-                w!("msctls_hotkey32"),
+                Class::Hotkey,
                 "",
                 WS_TABSTOP,
-                WS_EX_CLIENTEDGE,
                 id,
-                (170, y, 200, 24),
+                (X + 210, y, W - 210, 34),
             );
         }
 
         // --- Settings footer ---
         add(
             SETTINGS_TABS,
-            w!("STATIC"),
-            "Recording settings apply to the next recording.",
-            0,
+            Class::Static,
+            "Changes apply to the next recording.",
             0,
             ID_STATUS,
-            (16, 488, 388, 40),
+            (X, 482, W - 130, 40),
         );
         add(
             SETTINGS_TABS,
-            w!("BUTTON"),
-            "Save",
-            WS_TABSTOP | BS_DEFPUSHBUTTON,
-            0,
+            Class::Button,
+            "Save changes",
+            push | BS_DEFPUSHBUTTON,
             IDOK,
-            (414, 496, 90, 28),
+            (X + W - 118, 480, 118, 38),
         );
+
+        PAINT.with(|p| *p.borrow_mut() = Some(Paint { theme, fields, tab }));
 
         fill_settings(hwnd, cfg);
 
         UI.with(|u| {
             *u.borrow_mut() = Some(Ui {
                 hwnd,
-                font,
-                bold,
                 path,
                 tab: Tab::Record,
                 controls,
@@ -1052,10 +1564,19 @@ fn fill_settings(hwnd: HWND, cfg: &Config) {
     unsafe {
         if let Ok(combo) = GetDlgItem(hwnd, ID_CODEC) {
             SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            for name in [
-                w!("H.264 (recommended: light on the GPU)"),
-                w!("HEVC (smaller files, much more GPU)"),
-            ] {
+            // Measured on Kaby Lake: HEVC there runs on the 3D engine.
+            let gpu = hardware::detect();
+            let names = if !gpu.hevc {
+                [w!("H.264"), w!("HEVC, not available on this GPU")]
+            } else if gpu.vendor_id == encode::VENDOR_INTEL {
+                [
+                    w!("H.264, light on the GPU"),
+                    w!("HEVC, much heavier on Intel"),
+                ]
+            } else {
+                [w!("H.264, plays everywhere"), w!("HEVC, smaller files")]
+            };
+            for name in names {
                 SendMessageW(
                     combo,
                     CB_ADDSTRING,
@@ -1105,28 +1626,6 @@ fn fill_settings(hwnd: HWND, cfg: &Config) {
     }
     if dropped_win {
         set_text(hwnd, ID_STATUS, "A hotkey uses the Win key, which these boxes can't show: saving replaces it. To keep it, edit config.toml instead.");
-    }
-}
-
-/// The system message font at `dpi` (what dialogs use), optionally bold.
-fn message_font(dpi: u32, bold: bool) -> HFONT {
-    let mut ncm = NONCLIENTMETRICSW {
-        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: ncm has cbSize set; the font is deleted in WM_DESTROY.
-    unsafe {
-        let _ = SystemParametersInfoForDpi(
-            SPI_GETNONCLIENTMETRICS.0,
-            ncm.cbSize,
-            Some((&mut ncm as *mut NONCLIENTMETRICSW).cast()),
-            0,
-            dpi,
-        );
-        if bold {
-            ncm.lfMessageFont.lfWeight = 700;
-        }
-        CreateFontIndirectW(&ncm.lfMessageFont)
     }
 }
 
@@ -1204,10 +1703,14 @@ fn read_form(hwnd: HWND) -> Form {
 /// Shows `tab`'s controls and hides the rest.
 fn select_tab(hwnd: HWND, tab: Tab) {
     info!(?tab, "tab selected");
-    if let Some(t) = child(hwnd, ID_TAB) {
-        // SAFETY: our child.
-        unsafe { SendMessageW(t, TCM_SETCURSEL, WPARAM(tab.index()), LPARAM(0)) };
+    for (i, &t) in Tab::ALL.iter().enumerate() {
+        set_check(hwnd, ID_NAV + i as i32, t == tab);
     }
+    PAINT.with(|p| {
+        if let Some(p) = p.borrow_mut().as_mut() {
+            p.tab = tab;
+        }
+    });
     let effects = with_ui(|u| {
         u.tab = tab;
         for &(tabs, c) in &u.controls {
@@ -1220,6 +1723,7 @@ fn select_tab(hwnd: HWND, tab: Tab) {
         u.hotkey_effects()
     })
     .unwrap_or_default();
+    repaint(hwnd);
     run_effects(effects);
     refresh();
 }
@@ -1332,7 +1836,7 @@ impl Ui {
                 set_text(
                     self.hwnd,
                     ID_PREVIEW_NOTE,
-                    "Preview unavailable for this source right now.",
+                    "Can't preview this source right now",
                 );
                 return Vec::new();
             }
@@ -1353,6 +1857,19 @@ impl Ui {
             }
         }
         Vec::new()
+    }
+
+    /// The preview's child window is there only while something draws in it;
+    /// without it the window shows "Preview is off".
+    fn show_preview_box(&self) {
+        let live = self.preview.is_some() || self.tap_sent.is_some();
+        if let Some(c) = child(self.hwnd, ID_PREVIEW) {
+            let show = live && self.tab == Tab::Record;
+            // SAFETY: our child.
+            unsafe {
+                let _ = ShowWindow(c, if show { SW_SHOW } else { SW_HIDE });
+            }
+        }
     }
 
     /// The source changed: restart a running preview on the new one.
@@ -1391,12 +1908,9 @@ impl Ui {
         }
         self.was_recording = st.recording;
         let effects = self.sync_preview();
+        self.show_preview_box();
         if self.preview_failed.is_none() {
-            set_text(
-                hwnd,
-                ID_PREVIEW_NOTE,
-                "Turns off while recording (turn it back on if you like).",
-            );
+            set_text(hwnd, ID_PREVIEW_NOTE, "Turns off by itself while recording");
         }
 
         // Frames per second from the encoder counter.
@@ -1421,9 +1935,11 @@ impl Ui {
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len());
-        let (line1, line2) = status_lines(st, size, self.fps);
-        set_text(hwnd, ID_REC_STATUS, &line1);
-        set_text(hwnd, ID_REC_KEYS, &line2);
+        let s = status(st, size, self.fps);
+        set_text(hwnd, ID_REC_TIME, &s.time);
+        set_text(hwnd, ID_REC_STATUS, &s.state);
+        set_text(hwnd, ID_REC_FACTS, &s.facts);
+        set_text(hwnd, ID_REC_KEYS, &s.keys);
         set_text(
             hwnd,
             ID_RECORD,
@@ -1586,7 +2102,9 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                     u.preview_on = on;
                     u.restore_preview = false; // the user decided
                     u.preview_failed = None; // ticking it again retries
-                    u.sync_preview()
+                    let effects = u.sync_preview();
+                    u.show_preview_box();
+                    effects
                 })
                 .unwrap_or_default(),
             );
@@ -1636,6 +2154,14 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
             return;
         }
         (ID_BROWSE, BN_CLICKED) => browse(hwnd),
+        (ID_NAV..=ID_NAV_LAST, BN_CLICKED) => {
+            select_tab(hwnd, Tab::ALL[(id - ID_NAV) as usize]);
+            return;
+        }
+        (_, EN_SETFOCUS | EN_KILLFOCUS) => {
+            repaint(hwnd); // the frame shows which box has the focus
+            return;
+        }
         _ => return,
     }
     run_effects(effects);
@@ -1652,14 +2178,31 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_NOTIFY => {
             // SAFETY: WM_NOTIFY's lParam points to an NMHDR (at least).
-            let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
-            if hdr.idFrom == ID_TAB as usize && hdr.code == TCN_SELCHANGE {
-                // SAFETY: the tab control sent this.
-                let i = unsafe { SendMessageW(hdr.hwndFrom, TCM_GETCURSEL, WPARAM(0), LPARAM(0)) };
-                if let Some(&tab) = usize::try_from(i.0).ok().and_then(|i| Tab::ALL.get(i)) {
-                    select_tab(hwnd, tab);
-                }
+            let code = unsafe { (*(lparam.0 as *const NMHDR)).code };
+            if code != NM_CUSTOMDRAW {
+                return LRESULT(0);
             }
+            // SAFETY: only buttons send this here, with an NMCUSTOMDRAW.
+            let cd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+            if cd.dwDrawStage != CDDS_PREPAINT {
+                return LRESULT(0);
+            }
+            draw_button(cd);
+            LRESULT(CDRF_SKIPDEFAULT as isize)
+        }
+        WM_DRAWITEM => {
+            // SAFETY: WM_DRAWITEM's lParam points to a DRAWITEMSTRUCT.
+            draw_list_item(unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) });
+            LRESULT(1)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => control_colors(
+            msg,
+            HDC(wparam.0 as *mut core::ffi::c_void),
+            HWND(lparam.0 as *mut core::ffi::c_void),
+        ),
+        WM_ERASEBKGND => LRESULT(1), // WM_PAINT covers everything
+        WM_PAINT => {
+            paint_window(hwnd);
             LRESULT(0)
         }
         WM_TIMER | WM_UI_REFRESH => {
@@ -1696,18 +2239,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if let Some(p) = u.preview.take() {
                     let _ = p.stop(); // its thread ends on its own
                 }
-                // SAFETY: our window, timer and fonts; the controls using the
-                // fonts are being destroyed.
+                // SAFETY: our window and timer.
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER_STATUS);
-                    let _ = DeleteObject(u.font);
-                    let _ = DeleteObject(u.bold);
                 }
                 if u.hotkeys_suspended {
                     effects.push(Effect::SuspendHotkeys(false));
                 }
             }
             run_effects(effects);
+            PAINT.with(|p| p.borrow_mut().take());
             info!("main window closed");
             LRESULT(0)
         }
@@ -1836,6 +2377,7 @@ mod status_tests {
             window_exe: String::new(),
             window_title: String::new(),
             cursor: true,
+            encoder: "NVENC on NVIDIA GeForce RTX 2060".into(),
         }
     }
 
@@ -1850,36 +2392,31 @@ mod status_tests {
 
     #[test]
     fn status_text_follows_state() {
-        let (l1, l2) = status_lines(&st(), None, None);
-        assert_eq!(l1, "Ready");
-        assert_eq!(l2, "Ctrl+Alt+R starts recording");
+        let s = status(&st(), None, None);
+        assert_eq!((s.time.as_str(), s.state.as_str()), ("00:00", "Ready"));
+        assert_eq!(s.facts, "NVENC on NVIDIA GeForce RTX 2060");
+        assert_eq!(s.keys, "Ctrl+Alt+R starts recording");
 
-        let mut s = st();
-        s.recording = true;
-        s.elapsed = Some(Duration::from_secs(65));
-        s.dropped = 2;
-        let (l1, l2) = status_lines(&s, Some(4_500_000), Some(59.8));
-        assert_eq!(
-            l1,
-            "Recording  01:05   ·   4.5 MB   ·   60 fps   ·   2 dropped"
-        );
-        assert_eq!(l2, "Ctrl+Alt+R stops   ·   Ctrl+Alt+P pauses");
+        let mut u = st();
+        u.recording = true;
+        u.elapsed = Some(Duration::from_secs(65));
+        u.dropped = 2;
+        let s = status(&u, Some(4_500_000), Some(59.8));
+        assert_eq!((s.time.as_str(), s.state.as_str()), ("01:05", "Recording"));
+        assert_eq!(s.facts, "4.5 MB, 60 fps, 2 dropped frames");
+        assert_eq!(s.keys, "Ctrl+Alt+R stops, Ctrl+Alt+P pauses");
 
-        s.paused = true;
-        s.replay_on = true;
-        let (l1, l2) = status_lines(&s, None, None);
-        assert!(l1.starts_with("Paused  01:05"), "{l1}");
-        assert!(
-            l2.contains("Ctrl+Alt+P resumes") && l2.contains("saves the replay"),
-            "{l2}"
-        );
+        u.paused = true;
+        u.replay_on = true;
+        let s = status(&u, None, None);
+        assert_eq!((s.time.as_str(), s.state.as_str()), ("01:05", "Paused"));
+        assert!(s.keys.contains("Ctrl+Alt+P resumes"), "{}", s.keys);
+        assert!(s.keys.contains("saves the replay"), "{}", s.keys);
 
-        let mut r = st();
-        r.replay_on = true;
-        let (l1, _) = status_lines(&r, None, Some(30.0));
-        assert_eq!(
-            l1,
-            "Replay buffer on: keeps the last 30 s   ·   30 fps   ·   0 dropped"
-        );
+        let mut u = st();
+        u.replay_on = true;
+        let s = status(&u, None, Some(30.0));
+        assert_eq!(s.state, "Replay buffer keeps the last 30 s");
+        assert_eq!(s.facts, "30 fps, no dropped frames");
     }
 }
