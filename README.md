@@ -88,12 +88,12 @@ short test files in `%TEMP%` to look at.
 
 ## Install
 
-1. Download `khraycorder-<version>-windows-x64.zip` from [Releases](../../releases/latest).
-2. Unzip it anywhere and run `khraycorder.exe`. It appears in the tray (check the `^` overflow area
+1. Download `khraycorder.exe` from [Releases](../../releases/latest). Nothing else needs to be installed.
+2. Put it anywhere and run it. It appears in the tray (check the `^` overflow area
    and drag it onto the taskbar to keep it visible).
 
 There is no installer and nothing is written outside `%APPDATA%\khraycorder` (settings and logs) and
-your recordings folder. To uninstall, delete the folder and `%APPDATA%\khraycorder`.
+your recordings folder. To uninstall, delete the exe and `%APPDATA%\khraycorder`.
 
 > The release `.exe` is not code-signed, so Windows SmartScreen may warn the first time.
 > Choose **More info → Run anyway**, or build it yourself (below).
